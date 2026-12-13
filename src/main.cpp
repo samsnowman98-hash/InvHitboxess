@@ -1,5 +1,5 @@
 #include <Geode/Geode.hpp>
-#include <Geode/modify/PlayLayer.hpp>
+#include <Geode/modify/GJBaseGameLayer.hpp>
 #include <cmath>
 #include <algorithm>
 #include <vector>
@@ -84,9 +84,9 @@ static void addMinkowskiZone(
     float cx = rect.getMidX();
     float cy = rect.getMidY();
 
-    // 1. Круглые объекты (пилы и круглые хазарды): m_objectRadius > 0
-    if (obj->m_objectRadius > 0.f) {
-        float R = obj->m_objectRadius;
+    // 1. Круглые объекты (пилы): getObjectRadius() учитывает масштаб
+    float R = obj->getObjectRadius();
+    if (R > 0.f) {
         constexpr int N = 16;
         std::vector<CCPoint> pts;
         pts.reserve(N * 4);
@@ -103,17 +103,17 @@ static void addMinkowskiZone(
         return;
     }
 
-    // 2. Обычный прямоугольник без поворота (или поворот кратен 90°)
+    // 2. Обычный прямоугольник без поворота (или кратен 90°)
     float rot = obj->getRotation();
     if (std::abs(std::fmod(rot, 90.f)) < 0.01f) {
         addRect(node, inflate(rect, hw, hh), color);
         return;
     }
 
-    // 3. Повёрнутый прямоугольник: берём 4 реальных угла и поворачиваем на -rot
+    // 3. Повёрнутый прямоугольник
     float rx = rect.size.width * 0.5f;
     float ry = rect.size.height * 0.5f;
-    float a = -rot * static_cast<float>(M_PI) / 180.f; // в Cocos2d-x поворот по часовой
+    float a = -rot * static_cast<float>(M_PI) / 180.f;
     float ca = std::cos(a);
     float sa = std::sin(a);
 
@@ -135,30 +135,50 @@ static void addMinkowskiZone(
 }
 
 // ---------------------------------------------------------------------
-// PlayLayer: слой для рисования
+// GJBaseGameLayer: работает и в PlayLayer, и в LevelEditorLayer
 // ---------------------------------------------------------------------
 
-class $modify(IHPlayLayer, PlayLayer) {
+class $modify(IHGameLayer, GJBaseGameLayer) {
     struct Fields {
-        CCDrawNode* zoneNode = nullptr;
+        Ref<CCDrawNode> zoneNode = nullptr;
         CCDrawNode* dotNode = nullptr;
+        CCRenderTexture* renderTex = nullptr;
+        CCSize lastWinSize = CCSizeZero;
     };
 
-    void setupHasCompleted() {
-        PlayLayer::setupHasCompleted();
-
+    void ensureNodes() {
         auto f = m_fields.self();
-        f->zoneNode = CCDrawNode::create();
-        f->dotNode = CCDrawNode::create();
-        m_objectLayer->addChild(f->zoneNode, 1000);
-        m_objectLayer->addChild(f->dotNode, 1001);
+        if (!m_objectLayer) return;
+
+        if (!f->zoneNode) {
+            f->zoneNode = CCDrawNode::create();
+        }
+        if (!f->dotNode) {
+            f->dotNode = CCDrawNode::create();
+            m_objectLayer->addChild(f->dotNode, 1001);
+        }
+
+        auto winSize = CCDirector::sharedDirector()->getWinSize();
+        if (!f->renderTex || !f->lastWinSize.equals(winSize)) {
+            if (f->renderTex) {
+                f->renderTex->removeFromParent();
+            }
+            f->renderTex = CCRenderTexture::create(
+                static_cast<int>(winSize.width),
+                static_cast<int>(winSize.height)
+            );
+            f->renderTex->setPosition(winSize * 0.5f);
+            this->addChild(f->renderTex, 5);
+            f->lastWinSize = winSize;
+        }
     }
 
     void postUpdate(float dt) {
-        PlayLayer::postUpdate(dt);
+        GJBaseGameLayer::postUpdate(dt);
 
+        ensureNodes();
         auto f = m_fields.self();
-        if (!f->zoneNode || !f->dotNode) return;
+        if (!f->zoneNode || !f->dotNode || !f->renderTex || !m_objectLayer) return;
 
         f->zoneNode->clear();
         f->dotNode->clear();
@@ -177,13 +197,19 @@ class $modify(IHPlayLayer, PlayLayer) {
         setPlayerAlpha(m_player1, hidePlayer ? 0 : 255);
         if (m_player2) setPlayerAlpha(m_player2, hidePlayer ? 0 : 255);
 
-        if (!enabled) return;
+        if (!enabled) {
+            f->renderTex->setVisible(false);
+            return;
+        }
+        f->renderTex->setVisible(true);
 
         int opacity = mod->getSettingValue<int64_t>("zone-opacity");
         float dotSize = mod->getSettingValue<double>("dot-size");
         float margin = mod->getSettingValue<double>("extra-margin");
 
-        ccColor4F red = { 1.f, 0.f, 0.f, opacity / 255.f };
+        // Рисуем в RenderTexture сплошным красным (alpha = 1.0),
+        // чтобы при наложении зоны не склеивались, а прозрачность задаём всему слою целиком.
+        ccColor4F solidRed = { 1.f, 0.f, 0.f, 1.f };
         ccColor4F white = { 1.f, 1.f, 1.f, 1.f };
 
         auto winSize = CCDirector::sharedDirector()->getWinSize();
@@ -199,18 +225,22 @@ class $modify(IHPlayLayer, PlayLayer) {
         if (m_player1) players.push_back(m_player1);
         if (m_gameState.m_isDualMode && m_player2) players.push_back(m_player2);
 
-        // Рисуем белые круглые точки для каждого игрока
+        // Белые круглые точки для каждого игрока
         for (auto* player : players) {
             auto pr = player->getObjectRect();
-            drawCirclePoly(f->dotNode, { pr.getMidX(), pr.getMidY() }, dotSize, white);
+            if (pr.size.width > 0.f && pr.size.height > 0.f) {
+                drawCirclePoly(f->dotNode, { pr.getMidX(), pr.getMidY() }, dotSize, white);
+            }
         }
 
-        // Рисуем зоны (в dual-режиме избегаем двойной отрисовки, если размеры совпадают)
+        // Если в редакторе у игрока ещё не посчитан rect, берём стандартный 30x30
+        if (players.empty()) return;
+
         for (size_t idx = 0; idx < players.size(); idx++) {
             auto* player = players[idx];
             auto pr = player->getObjectRect();
-            float hw = pr.size.width * 0.5f;
-            float hh = pr.size.height * 0.5f;
+            float hw = (pr.size.width > 0.f ? pr.size.width : 30.f) * 0.5f;
+            float hh = (pr.size.height > 0.f ? pr.size.height : 30.f) * 0.5f;
 
             if (idx == 1) {
                 auto pr0 = players[0]->getObjectRect();
@@ -221,8 +251,6 @@ class $modify(IHPlayLayer, PlayLayer) {
                 }
             }
 
-            // Для Solid-блоков опасен только внутренний хитбокс (~30% от игрока),
-            // кроме режима Волны (m_isDart), где убивает внешний хитбокс.
             float solidFactor = player->m_isDart ? 1.f : 0.3f;
 
             for (auto* obj : CCArrayExt<GameObject*>(m_objects)) {
@@ -236,8 +264,15 @@ class $modify(IHPlayLayer, PlayLayer) {
                 auto r = obj->getObjectRect();
                 if (!view.intersectsRect(inflate(r, useW, useH))) continue;
 
-                addMinkowskiZone(f->zoneNode, obj, useW, useH, red);
+                addMinkowskiZone(f->zoneNode, obj, useW, useH, solidRed);
             }
         }
+
+        // Выводим все зоны в RenderTexture с учётом трансформации камеры/objectLayer
+        f->zoneNode->setAdditionalTransform(m_objectLayer->nodeToWorldTransform());
+        f->renderTex->beginWithClear(0.f, 0.f, 0.f, 0.f);
+        f->zoneNode->visit();
+        f->renderTex->end();
+        f->renderTex->getSprite()->setOpacity(static_cast<GLubyte>(opacity));
     }
 };

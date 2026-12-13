@@ -7,21 +7,73 @@
   },
   "id": "yourname.inversive-hitbox",
   "name": "Inversive Hitbox",
-  "version": "v1.0.0",
+  "version": "v1.1.0",
   "developer": "YourName",
-  "description": "Shows only the player's center dot and the unified red zone where the center would cause death.",
+  "description": "Seamless Minkowski hitbox zones by category, pinpoint player center dot, smooth size morphing, trail, and live editor support.",
   "settings": {
     "enabled": {
       "type": "bool",
       "name": "Enable Mod",
-      "description": "Toggle inversive hitbox rendering.",
+      "description": "Master toggle for Inversive Hitbox rendering.",
+      "default": true
+    },
+    "pause-button": {
+      "type": "bool",
+      "name": "Pause Menu Button",
+      "description": "Add a quick toggle button (IH) to the pause menu.",
+      "default": true
+    },
+    "only-practice": {
+      "type": "bool",
+      "name": "Only in Practice / Editor",
+      "description": "Render zones only in Practice Mode, Testmode, or the Level Editor.",
+      "default": false
+    },
+    "show-on-death": {
+      "type": "bool",
+      "name": "Show Only on Death",
+      "description": "Keep zones hidden while alive and reveal them immediately upon dying.",
+      "default": false
+    },
+    "hide-player": {
+      "type": "bool",
+      "name": "Hide Player Icon",
+      "description": "Hide player sprites while hitbox zones are actively shown.",
       "default": true
     },
     "zone-opacity": {
       "type": "int",
       "name": "Zone Opacity",
-      "description": "Transparency of the red death zone (0 - 255).",
-      "default": 90,
+      "description": "Fill transparency of hitbox zones (0 - 255).",
+      "default": 95,
+      "min": 0,
+      "max": 255,
+      "control": {
+        "slider": true
+      }
+    },
+    "zone-outline": {
+      "type": "bool",
+      "name": "Seamless Zone Outline",
+      "description": "Draw a crisp outer contour around merged zones.",
+      "default": true
+    },
+    "outline-width": {
+      "type": "float",
+      "name": "Outline Width",
+      "description": "Thickness of the outer zone border in world units.",
+      "default": 0.8,
+      "min": 0.2,
+      "max": 3.0,
+      "control": {
+        "slider": true
+      }
+    },
+    "outline-opacity": {
+      "type": "int",
+      "name": "Outline Opacity",
+      "description": "Transparency of the outer zone border (0 - 255).",
+      "default": 200,
       "min": 0,
       "max": 255,
       "control": {
@@ -30,25 +82,136 @@
     },
     "dot-size": {
       "type": "float",
-      "name": "Dot Size",
-      "description": "Radius of the player center dot.",
-      "default": 1.2,
-      "min": 0.3,
-      "max": 5.0
+      "name": "Outer Dot Size",
+      "description": "Radius of the smooth outer player circle.",
+      "default": 1.8,
+      "min": 0.4,
+      "max": 6.0,
+      "control": {
+        "slider": true
+      }
+    },
+    "pinpoint-ratio": {
+      "type": "float",
+      "name": "Inner Pinpoint Ratio",
+      "description": "Relative size of the exact center pinpoint inside the outer dot.",
+      "default": 0.30,
+      "min": 0.10,
+      "max": 0.70,
+      "control": {
+        "slider": true
+      }
+    },
+    "show-trail": {
+      "type": "bool",
+      "name": "Show Center Trail",
+      "description": "Draw a fading trajectory line behind the player center pinpoint.",
+      "default": true
+    },
+    "trail-length": {
+      "type": "float",
+      "name": "Trail Duration (sec)",
+      "description": "How many seconds of player movement history to keep in the trail.",
+      "default": 0.65,
+      "min": 0.1,
+      "max": 3.0,
+      "control": {
+        "slider": true
+      }
+    },
+    "smooth-morph": {
+      "type": "bool",
+      "name": "Smooth Size Transitions",
+      "description": "Smoothly animate hitbox zones when switching mini/normal or gamemodes.",
+      "default": true
+    },
+    "morph-speed": {
+      "type": "float",
+      "name": "Transition Speed",
+      "description": "Animation speed of hitbox size transitions.",
+      "default": 14.0,
+      "min": 3.0,
+      "max": 40.0,
+      "control": {
+        "slider": true
+      }
+    },
+    "show-solids": {
+      "type": "bool",
+      "name": "Show Solid Blocks (Blue)",
+      "description": "Show deadly zones for solid blocks and slopes.",
+      "default": true
+    },
+    "show-interactive": {
+      "type": "bool",
+      "name": "Show Portals, Pads & Triggers",
+      "description": "Show green zones for portals, pads, collectibles, and (in Editor) triggers.",
+      "default": true
+    },
+    "show-orbs": {
+      "type": "bool",
+      "name": "Show Orbs (Dark Green)",
+      "description": "Show darker green activation zones for all orbs/rings.",
+      "default": true
     },
     "extra-margin": {
       "type": "float",
       "name": "Offscreen Margin",
-      "description": "Extra distance outside the screen to render zones (in units).",
+      "description": "Extra distance outside the camera view to render zones.",
       "default": 120.0,
       "min": 0.0,
-      "max": 600.0
+      "max": 500.0,
+      "control": {
+        "slider": true
+      }
     },
-    "hide-player": {
-      "type": "bool",
-      "name": "Hide Player Icon",
-      "description": "Hide the player sprite when the mod is enabled.",
-      "default": true
+    "hazard-color": {
+      "type": "rgb",
+      "name": "Hazards Color",
+      "description": "Color for spikes, saws, and deadly hazards.",
+      "default": "#ff2828"
+    },
+    "solid-color": {
+      "type": "rgb",
+      "name": "Solids Color",
+      "description": "Color for solid blocks and slopes.",
+      "default": "#2d73ff"
+    },
+    "interactive-color": {
+      "type": "rgb",
+      "name": "Portals / Pads / Triggers Color",
+      "description": "Color for portals, pads, collectibles, and editor triggers.",
+      "default": "#32eb55"
+    },
+    "orb-color": {
+      "type": "rgb",
+      "name": "Orbs Color",
+      "description": "Color for jump rings and orbs.",
+      "default": "#0f9137"
+    },
+    "p1-dot-color": {
+      "type": "rgb",
+      "name": "Player 1 Dot & Trail Color",
+      "description": "Color of Player 1 outer dot and trail.",
+      "default": "#ffffff"
+    },
+    "p2-dot-color": {
+      "type": "rgb",
+      "name": "Player 2 Dot & Trail Color",
+      "description": "Color of Player 2 outer dot and trail in Dual mode.",
+      "default": "#ffe020"
+    },
+    "p2-hazard-color": {
+      "type": "rgb",
+      "name": "Dual P2 Asymmetric Hazard Color",
+      "description": "Hazard zone color for Player 2 when P2 has a different hitbox size.",
+      "default": "#d838ff"
+    },
+    "p2-solid-color": {
+      "type": "rgb",
+      "name": "Dual P2 Asymmetric Solid Color",
+      "description": "Solid zone color for Player 2 when P2 has a different hitbox size.",
+      "default": "#ff9218"
     }
   }
 }

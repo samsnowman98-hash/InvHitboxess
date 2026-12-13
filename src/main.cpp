@@ -208,6 +208,13 @@ namespace {
     }
 
     template <typename T>
+    void markObjectRectDirty(T* obj) {
+        if constexpr (requires { obj->m_isObjectRectDirty; }) {
+            obj->m_isObjectRectDirty = true;
+        }
+    }
+
+    template <typename T>
     bool extractOBBCorners(T* obb, CCPoint out[4]) {
         if (!obb) return false;
         if constexpr (requires { obb->m_p1_1; obb->m_p1_2; obb->m_p1_3; obb->m_p1_4; }) {
@@ -219,6 +226,16 @@ namespace {
         } else if constexpr (requires { obb->m_corners; }) {
             for (int i = 0; i < 4; i++) out[i] = obb->m_corners[i];
             return true;
+        }
+        return false;
+    }
+
+    template <typename T>
+    bool tryGetObjectOBBCorners(T* obj, CCPoint out[4]) {
+        if constexpr (requires { obj->getOrientedBox(); }) {
+            if (auto* obb = obj->getOrientedBox()) {
+                return extractOBBCorners(obb, out);
+            }
         }
         return false;
     }
@@ -273,9 +290,7 @@ namespace {
             return obj->getObjectRect();
         }
         obj->setRotation(0.f);
-        if constexpr (requires { obj->m_objectRectDirty; }) {
-            obj->m_objectRectDirty = true;
-        }
+        markObjectRectDirty(obj);
         CCRect r = obj->getObjectRect();
         if (std::abs(savedRX - savedRY) < 0.001f) {
             obj->setRotation(savedRX);
@@ -283,9 +298,7 @@ namespace {
             obj->setRotationX(savedRX);
             obj->setRotationY(savedRY);
         }
-        if constexpr (requires { obj->m_objectRectDirty; }) {
-            obj->m_objectRectDirty = true;
-        }
+        markObjectRectDirty(obj);
         return r;
     }
 
@@ -314,14 +327,10 @@ namespace {
         }
 
         // 2. Произвольный угол / Rotate Trigger / oriented: берём реальный OBB2D из GD
-        if constexpr (requires { obj->getOrientedBox(); }) {
-            if (auto* obb = obj->getOrientedBox()) {
-                CCPoint obbCorners[4];
-                if (extractOBBCorners(obb, obbCorners) && isValidQuad(obbCorners)) {
-                    for (int i = 0; i < 4; i++) out[i] = obbCorners[i];
-                    return;
-                }
-            }
+        CCPoint obbCorners[4];
+        if (tryGetObjectOBBCorners(obj, obbCorners) && isValidQuad(obbCorners)) {
+            for (int i = 0; i < 4; i++) out[i] = obbCorners[i];
+            return;
         }
 
         // 3. Безопасный фоллбэк

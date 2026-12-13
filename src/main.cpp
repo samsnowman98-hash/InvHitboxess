@@ -6,14 +6,15 @@
 #include <Geode/modify/PauseLayer.hpp>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <set>
+#include <memory>
 #include <string>
-#include <unordered_map>
+#include <string_view>
 #include <vector>
 
 using namespace geode::prelude;
@@ -21,6 +22,9 @@ using namespace geode::prelude;
 namespace {
     constexpr float kPi = 3.14159265358979323846f;
     constexpr int kOverlayTag = 0x49484F56;
+
+    std::atomic<uint32_t> g_settingsGeneration{ 1 };
+    bool g_hasSettingListener = false;
 
     struct ColorVert {
         float x;
@@ -33,19 +37,32 @@ namespace {
     static_assert(sizeof(ColorVert) == 12, "ColorVert must be 12 bytes");
 
     struct TrigLUT {
-        static constexpr int kCircleSegs = 24;
-        std::array<float, kCircleSegs> circleCos{};
-        std::array<float, kCircleSegs> circleSin{};
+        static constexpr int kSegSmall = 12;
+        static constexpr int kSegMed   = 16;
+        static constexpr int kSegLarge = 24;
+
+        std::array<float, kSegSmall + 1> cos12{};
+        std::array<float, kSegSmall + 1> sin12{};
+        std::array<float, kSegMed + 1>   cos16{};
+        std::array<float, kSegMed + 1>   sin16{};
+        std::array<float, kSegLarge + 1> cos24{};
+        std::array<float, kSegLarge + 1> sin24{};
+
         TrigLUT() {
-            for (int i = 0; i < kCircleSegs; i++) {
-                float a = static_cast<float>(i) / kCircleSegs * 2.f * kPi;
-                circleCos[i] = std::cos(a);
-                circleSin[i] = std::sin(a);
-            }
+            auto fill = [](float* c, float* s, int n) {
+                for (int i = 0; i <= n; i++) {
+                    float a = (i == n) ? 0.f : (static_cast<float>(i) / n * 2.f * kPi);
+                    c[i] = std::cos(a);
+                    s[i] = std::sin(a);
+                }
+            };
+            fill(cos12.data(), sin12.data(), kSegSmall);
+            fill(cos16.data(), sin16.data(), kSegMed);
+            fill(cos24.data(), sin24.data(), kSegLarge);
         }
     };
 
-    TrigLUT const& getLUT() {
+    inline TrigLUT const& getLUT() {
         static TrigLUT const s_lut;
         return s_lut;
     }
@@ -65,18 +82,144 @@ namespace {
         return true;
     }
 
-    template <typename T>
-    T getSettingSafe(char const* key, T fallback) {
-        auto* mod = Mod::get();
-        if (!mod || !key) return fallback;
-        static std::set<std::string> s_missing;
-        std::string k(key);
-        if (s_missing.count(k)) return fallback;
-        if (!hasSettingSafe(mod, key)) {
-            s_missing.insert(k);
-            return fallback;
+    template <typename S>
+    double tryGetSettingMax(S* s) {
+        if constexpr (requires { s->getMaxValue().has_value(); *s->getMaxValue(); }) {
+            if (auto mx = s->getMaxValue(); mx.has_value()) {
+                return static_cast<double>(*mx);
+            }
+        } else if constexpr (requires { s->getMaxValue(); }) {
+            return static_cast<double>(s->getMaxValue());
         }
-        return mod->getSettingValue<T>(key);
+        return -1.0;
+    }
+
+    template <typename SettingT = BoolSettingV3>
+    bool getBoolSettingSafe(Mod* mod, char const* key, bool fallback) {
+        if (!mod || !key || !hasSettingSafe(mod, key)) return fallback;
+        auto s = mod->getSetting(key);
+        if (!s) return fallback;
+        if constexpr (requires { dynamic_cast<SettingT*>(s.get())->getValue(); }) {
+            if (auto* bs = dynamic_cast<SettingT*>(s.get())) {
+                return static_cast<bool>(bs->getValue());
+            }
+        }
+        return mod->getSettingValue<bool>(key);
+    }
+
+    template <typename FloatT = FloatSettingV3, typename IntT = IntSettingV3>
+    double getDoubleSettingSafe(Mod* mod, char const* key, double fallback) {
+        if (!mod || !key || !hasSettingSafe(mod, key)) return fallback;
+        auto s = mod->getSetting(key);
+        if (!s) return fallback;
+        if constexpr (requires { dynamic_cast<FloatT*>(s.get())->getValue(); }) {
+            if (auto* fs = dynamic_cast<FloatT*>(s.get())) {
+                return static_cast<double>(fs->getValue());
+            }
+        }
+        if constexpr (requires { dynamic_cast<IntT*>(s.get())->getValue(); }) {
+            if (auto* is = dynamic_cast<IntT*>(s.get())) {
+                return static_cast<double>(is->getValue());
+            }
+        }
+        return mod->getSettingValue<double>(key);
+    }
+
+    template <typename IntT = IntSettingV3, typename FloatT = FloatSettingV3>
+    int getOpacity255SettingSafe(Mod* mod, char const* key, int fallback) {
+        if (!mod || !key || !hasSettingSafe(mod, key)) return fallback;
+        auto s = mod->getSetting(key);
+        if (!s) return fallback;
+        if constexpr (requires { dynamic_cast<IntT*>(s.get())->getValue(); }) {
+            if (auto* is = dynamic_cast<IntT*>(s.get())) {
+                double val = static_cast<double>(is->getValue());
+                double mx = tryGetSettingMax(is);
+                if (mx > 1.0 && mx <= 100.01) {
+                    val = val * (255.0 / mx);
+                }
+                return std::clamp(static_cast<int>(std::lround(val)), 0, 255);
+            }
+        }
+        if constexpr (requires { dynamic_cast<FloatT*>(s.get())->getValue(); }) {
+            if (auto* fs = dynamic_cast<FloatT*>(s.get())) {
+                double val = static_cast<double>(fs->getValue());
+                double mx = tryGetSettingMax(fs);
+                if (mx > 0.0 && mx <= 1.01) {
+                    val *= 255.0;
+                } else if (mx > 1.01 && mx <= 100.01) {
+                    val = val * (255.0 / mx);
+                } else if (mx < 0.0 && val > 0.0 && val <= 1.0) {
+                    val *= 255.0;
+                }
+                return std::clamp(static_cast<int>(std::lround(val)), 0, 255);
+            }
+        }
+        return std::clamp(static_cast<int>(mod->getSettingValue<int64_t>(key)), 0, 255);
+    }
+
+    template <typename FloatT = FloatSettingV3, typename IntT = IntSettingV3>
+    float getNormalizedOpacitySettingSafe(Mod* mod, char const* key, float fallback) {
+        if (!mod || !key || !hasSettingSafe(mod, key)) return fallback;
+        auto s = mod->getSetting(key);
+        if (!s) return fallback;
+        if constexpr (requires { dynamic_cast<FloatT*>(s.get())->getValue(); }) {
+            if (auto* fs = dynamic_cast<FloatT*>(s.get())) {
+                double val = static_cast<double>(fs->getValue());
+                double mx = tryGetSettingMax(fs);
+                if (mx > 1.01) {
+                    val /= mx;
+                } else if (mx < 0.0 && val > 1.0) {
+                    val = (val <= 100.0) ? (val / 100.0) : (val / 255.0);
+                }
+                return std::clamp(static_cast<float>(val), 0.f, 1.f);
+            }
+        }
+        if constexpr (requires { dynamic_cast<IntT*>(s.get())->getValue(); }) {
+            if (auto* is = dynamic_cast<IntT*>(s.get())) {
+                double val = static_cast<double>(is->getValue());
+                double mx = tryGetSettingMax(is);
+                double denom = (mx > 0.0) ? mx : 255.0;
+                return std::clamp(static_cast<float>(val / denom), 0.f, 1.f);
+            }
+        }
+        return std::clamp(static_cast<float>(mod->getSettingValue<double>(key)), 0.f, 1.f);
+    }
+
+    template <typename C3T = Color3BSettingV3, typename C4T = Color4BSettingV3>
+    ccColor3B getColorSettingSafe(Mod* mod, char const* key, ccColor3B fallback) {
+        if (!mod || !key || !hasSettingSafe(mod, key)) return fallback;
+        auto s = mod->getSetting(key);
+        if (!s) return fallback;
+        if constexpr (requires { dynamic_cast<C3T*>(s.get())->getValue(); }) {
+            if (auto* c3 = dynamic_cast<C3T*>(s.get())) {
+                return c3->getValue();
+            }
+        }
+        if constexpr (requires { dynamic_cast<C4T*>(s.get())->getValue(); }) {
+            if (auto* c4 = dynamic_cast<C4T*>(s.get())) {
+                auto v = c4->getValue();
+                return ccColor3B{ v.r, v.g, v.b };
+            }
+        }
+        return mod->getSettingValue<ccColor3B>(key);
+    }
+
+    template <typename SettingT = SettingV3>
+    void installSettingListener() {
+        auto bump = []() {
+            g_settingsGeneration.fetch_add(1, std::memory_order_relaxed);
+        };
+        if constexpr (requires {
+            listenForAllSettingChanges([bump](std::string_view, std::shared_ptr<SettingT>) { bump(); });
+        }) {
+            listenForAllSettingChanges([bump](std::string_view, std::shared_ptr<SettingT>) { bump(); });
+            g_hasSettingListener = true;
+        } else if constexpr (requires {
+            listenForAllSettingChanges([bump](std::shared_ptr<SettingT>) { bump(); });
+        }) {
+            listenForAllSettingChanges([bump](std::shared_ptr<SettingT>) { bump(); });
+            g_hasSettingListener = true;
+        }
     }
 
     template <typename T>
@@ -98,8 +241,11 @@ namespace {
         LayerCount       = 6
     };
 
+    inline bool sameColor3B(ccColor3B a, ccColor3B b) {
+        return a.r == b.r && a.g == b.g && a.b == b.b;
+    }
+
     struct ModConfig {
-        int version = 0;
         bool enabled = true;
         bool pauseButton = true;
         bool onlyPractice = false;
@@ -134,39 +280,40 @@ namespace {
         ccColor3B p2SolidColor     = { 255, 146, 24 };
 
         void reload() {
-            version++;
-            enabled          = getSettingSafe<bool>("enabled", true);
-            pauseButton      = getSettingSafe<bool>("pause-button", true);
-            onlyPractice     = getSettingSafe<bool>("only-practice", false);
-            showOnDeath      = getSettingSafe<bool>("show-on-death", false);
-            hidePlayer       = getSettingSafe<bool>("hide-player", true);
-            zoneOpacity      = std::clamp(static_cast<int>(getSettingSafe<int64_t>("zone-opacity", 95)), 0, 255);
-            zoneOutline      = getSettingSafe<bool>("zone-outline", true);
-            outlineWidth     = static_cast<float>(getSettingSafe<double>("outline-width", 0.8));
-            outlineOpacity   = std::clamp(static_cast<int>(getSettingSafe<int64_t>("outline-opacity", 200)), 0, 255);
-            dotSize          = static_cast<float>(getSettingSafe<double>("dot-size", 1.8));
-            pinpointRatio    = static_cast<float>(getSettingSafe<double>("pinpoint-ratio", 0.30));
-            showTrail        = getSettingSafe<bool>("show-trail", true);
-            trailLength      = static_cast<float>(getSettingSafe<double>("trail-length", 0.65));
-            smoothMorph      = getSettingSafe<bool>("smooth-morph", true);
-            morphSpeed       = static_cast<float>(getSettingSafe<double>("morph-speed", 14.0));
-            showSolids       = getSettingSafe<bool>("show-solids", true);
-            showInteractive  = getSettingSafe<bool>("show-interactive", true);
-            showOrbs         = getSettingSafe<bool>("show-orbs", true);
-            extraMargin      = static_cast<float>(getSettingSafe<double>("extra-margin", 120.0));
-            hotZoneHighlight = getSettingSafe<bool>("hot-zone-highlight", true);
-            hotOpacity       = std::clamp(static_cast<float>(getSettingSafe<double>("hot-opacity", 0.10)), 0.f, 0.25f);
-            proximityHeat    = getSettingSafe<bool>("proximity-heat", false);
-            showInnerBox     = getSettingSafe<bool>("show-inner-box", false);
-            deathLog         = getSettingSafe<bool>("death-log", false);
-            hazardColor      = getSettingSafe<ccColor3B>("hazard-color", ccColor3B{ 255, 40, 40 });
-            solidColor       = getSettingSafe<ccColor3B>("solid-color", ccColor3B{ 45, 115, 255 });
-            interactiveColor = getSettingSafe<ccColor3B>("interactive-color", ccColor3B{ 50, 235, 85 });
-            orbColor         = getSettingSafe<ccColor3B>("orb-color", ccColor3B{ 15, 145, 55 });
-            p1DotColor       = getSettingSafe<ccColor3B>("p1-dot-color", ccColor3B{ 255, 255, 255 });
-            p2DotColor       = getSettingSafe<ccColor3B>("p2-dot-color", ccColor3B{ 255, 224, 32 });
-            p2HazardColor    = getSettingSafe<ccColor3B>("p2-hazard-color", ccColor3B{ 216, 56, 255 });
-            p2SolidColor     = getSettingSafe<ccColor3B>("p2-solid-color", ccColor3B{ 255, 146, 24 });
+            auto* mod = Mod::get();
+            if (!mod) return;
+            enabled          = getBoolSettingSafe(mod, "enabled", true);
+            pauseButton      = getBoolSettingSafe(mod, "pause-button", true);
+            onlyPractice     = getBoolSettingSafe(mod, "only-practice", false);
+            showOnDeath      = getBoolSettingSafe(mod, "show-on-death", false);
+            hidePlayer       = getBoolSettingSafe(mod, "hide-player", true);
+            zoneOpacity      = getOpacity255SettingSafe(mod, "zone-opacity", 95);
+            zoneOutline      = getBoolSettingSafe(mod, "zone-outline", true);
+            outlineWidth     = std::max(0.f, static_cast<float>(getDoubleSettingSafe(mod, "outline-width", 0.8)));
+            outlineOpacity   = getOpacity255SettingSafe(mod, "outline-opacity", 200);
+            dotSize          = std::clamp(static_cast<float>(getDoubleSettingSafe(mod, "dot-size", 1.8)), 0.1f, 32.f);
+            pinpointRatio    = std::clamp(static_cast<float>(getDoubleSettingSafe(mod, "pinpoint-ratio", 0.30)), 0.05f, 0.95f);
+            showTrail        = getBoolSettingSafe(mod, "show-trail", true);
+            trailLength      = std::max(0.f, static_cast<float>(getDoubleSettingSafe(mod, "trail-length", 0.65)));
+            smoothMorph      = getBoolSettingSafe(mod, "smooth-morph", true);
+            morphSpeed       = std::clamp(static_cast<float>(getDoubleSettingSafe(mod, "morph-speed", 14.0)), 0.1f, 200.f);
+            showSolids       = getBoolSettingSafe(mod, "show-solids", true);
+            showInteractive  = getBoolSettingSafe(mod, "show-interactive", true);
+            showOrbs         = getBoolSettingSafe(mod, "show-orbs", true);
+            extraMargin      = std::clamp(static_cast<float>(getDoubleSettingSafe(mod, "extra-margin", 120.0)), 0.f, 1000.f);
+            hotZoneHighlight = getBoolSettingSafe(mod, "hot-zone-highlight", true);
+            hotOpacity       = getNormalizedOpacitySettingSafe(mod, "hot-opacity", 0.10f);
+            proximityHeat    = getBoolSettingSafe(mod, "proximity-heat", false);
+            showInnerBox     = getBoolSettingSafe(mod, "show-inner-box", false);
+            deathLog         = getBoolSettingSafe(mod, "death-log", false);
+            hazardColor      = getColorSettingSafe(mod, "hazard-color", ccColor3B{ 255, 40, 40 });
+            solidColor       = getColorSettingSafe(mod, "solid-color", ccColor3B{ 45, 115, 255 });
+            interactiveColor = getColorSettingSafe(mod, "interactive-color", ccColor3B{ 50, 235, 85 });
+            orbColor         = getColorSettingSafe(mod, "orb-color", ccColor3B{ 15, 145, 55 });
+            p1DotColor       = getColorSettingSafe(mod, "p1-dot-color", ccColor3B{ 255, 255, 255 });
+            p2DotColor       = getColorSettingSafe(mod, "p2-dot-color", ccColor3B{ 255, 224, 32 });
+            p2HazardColor    = getColorSettingSafe(mod, "p2-hazard-color", ccColor3B{ 216, 56, 255 });
+            p2SolidColor     = getColorSettingSafe(mod, "p2-solid-color", ccColor3B{ 255, 146, 24 });
         }
     };
 
@@ -186,7 +333,7 @@ namespace {
     SavedEditorTrail g_savedTrail;
 
     template <typename T>
-    bool checkPassable(T* obj) {
+    inline bool checkPassable(T* obj) {
         if constexpr (requires { obj->m_isPassable; }) {
             if (obj->m_isPassable) return true;
         }
@@ -194,7 +341,7 @@ namespace {
     }
 
     template <typename T>
-    bool checkNoTouch(T* obj) {
+    inline bool checkNoTouch(T* obj) {
         if constexpr (requires { obj->m_isNoTouch; }) {
             if (obj->m_isNoTouch) return true;
         }
@@ -202,7 +349,7 @@ namespace {
     }
 
     template <typename T>
-    bool checkSlopeHazard(T* obj) {
+    inline bool checkSlopeHazard(T* obj) {
         if constexpr (requires { obj->m_slopeIsHazard; }) {
             if (obj->m_slopeIsHazard) return true;
         }
@@ -210,7 +357,7 @@ namespace {
     }
 
     template <typename T>
-    int getSlopeDirectionSafe(T* obj) {
+    inline int getSlopeDirectionSafe(T* obj) {
         if constexpr (requires { obj->m_slopeDirection; }) {
             return static_cast<int>(obj->m_slopeDirection);
         }
@@ -218,7 +365,7 @@ namespace {
     }
 
     template <typename T>
-    int getGroupCountSafe(T* obj) {
+    inline int getGroupCountSafe(T* obj) {
         if constexpr (requires { obj->m_groupCount; }) {
             return static_cast<int>(obj->m_groupCount);
         }
@@ -226,7 +373,7 @@ namespace {
     }
 
     template <typename T>
-    bool checkIsTrigger(T* obj) {
+    inline bool checkIsTrigger(T* obj) {
         if constexpr (requires { obj->m_isTrigger; }) {
             if (obj->m_isTrigger) return true;
         }
@@ -234,7 +381,7 @@ namespace {
     }
 
     template <typename T>
-    bool checkTouchTriggered(T* obj) {
+    inline bool checkTouchTriggered(T* obj) {
         if (auto* eff = typeinfo_cast<EffectGameObject*>(obj)) {
             if constexpr (requires { eff->m_isTouchTriggered; }) {
                 return eff->m_isTouchTriggered;
@@ -244,7 +391,7 @@ namespace {
     }
 
     template <typename T>
-    bool checkEditorPlaying(T* editor) {
+    inline bool checkEditorPlaying(T* editor) {
         if (!editor) return false;
         if constexpr (requires { editor->m_playbackMode; }) {
             return editor->m_playbackMode != PlaybackMode::Not;
@@ -253,7 +400,7 @@ namespace {
     }
 
     template <typename T>
-    bool checkShouldUseOuterOb(T* obj) {
+    inline bool checkShouldUseOuterOb(T* obj) {
         if constexpr (requires { obj->m_shouldUseOuterOb; }) {
             return obj->m_shouldUseOuterOb;
         }
@@ -261,7 +408,7 @@ namespace {
     }
 
     template <typename T>
-    bool checkFixRadiusCollision(T* layer) {
+    inline bool checkFixRadiusCollision(T* layer) {
         if constexpr (requires { layer->m_levelSettings->m_fixRadiusCollision; }) {
             if (layer->m_levelSettings) {
                 return layer->m_levelSettings->m_fixRadiusCollision;
@@ -271,7 +418,7 @@ namespace {
     }
 
     template <typename T>
-    double getLevelTimeSafe(T* layer) {
+    inline double getLevelTimeSafe(T* layer) {
         if constexpr (requires { layer->m_gameState.m_levelTime; }) {
             return static_cast<double>(layer->m_gameState.m_levelTime);
         }
@@ -279,7 +426,7 @@ namespace {
     }
 
     template <typename T>
-    bool extractOBBCorners(T* obb, CCPoint out[4]) {
+    inline bool extractOBBCorners(T* obb, CCPoint out[4]) {
         if (!obb) return false;
         if constexpr (requires { obb->m_corners; }) {
             for (int i = 0; i < 4; i++) {
@@ -292,7 +439,7 @@ namespace {
     }
 
     template <typename T>
-    bool tryGetObjectOBBCorners(T* obj, CCPoint out[4]) {
+    inline bool tryGetObjectOBBCorners(T* obj, CCPoint out[4]) {
         if (!obj) return false;
         if constexpr (requires { obj->getOrientedBox(); }) {
             if (auto* obb = obj->getOrientedBox()) {
@@ -309,17 +456,6 @@ namespace {
         return a;
     }
 
-    inline CCPoint rotatePointAroundCW(CCPoint pt, CCPoint pivot, float rotXDeg, float rotYDeg) {
-        float radX = rotXDeg * kPi / 180.f;
-        float radY = rotYDeg * kPi / 180.f;
-        float dx = pt.x - pivot.x;
-        float dy = pt.y - pivot.y;
-        return ccp(
-            pivot.x + dx * std::cos(radY) + dy * std::sin(radX),
-            pivot.y - dx * std::sin(radY) + dy * std::cos(radX)
-        );
-    }
-
     inline bool isValidQuad(CCPoint const q[4]) {
         for (int i = 0; i < 4; i++) {
             if (!isFinitePoint(q[i])) return false;
@@ -331,8 +467,8 @@ namespace {
         return (maxX - minX) > 0.01f || (maxY - minY) > 0.01f;
     }
 
-    template <int kMaxIn>
-    int convexHull(CCPoint const (&pts)[kMaxIn], int n, CCPoint* hull, int maxOut = 16) {
+    // Быстрая выпуклая оболочка (сортировка вставками для N <= 32 быстрее std::sort)
+    int convexHullPts(CCPoint const* pts, int n, CCPoint* hull, int maxOut = 16) {
         if (n < 1 || maxOut < 3) return 0;
         CCPoint sorted[32];
         int validN = 0;
@@ -344,9 +480,15 @@ namespace {
         }
         if (validN < 1) return 0;
 
-        std::sort(sorted, sorted + validN, [](CCPoint const& a, CCPoint const& b) {
-            return a.x < b.x || (a.x == b.x && a.y < b.y);
-        });
+        for (int i = 1; i < validN; i++) {
+            CCPoint key = sorted[i];
+            int j = i - 1;
+            while (j >= 0 && (sorted[j].x > key.x || (sorted[j].x == key.x && sorted[j].y > key.y))) {
+                sorted[j + 1] = sorted[j];
+                j--;
+            }
+            sorted[j + 1] = key;
+        }
 
         auto cross = [](CCPoint const& o, CCPoint const& a, CCPoint const& b) {
             return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
@@ -369,16 +511,38 @@ namespace {
         return outCount;
     }
 
-    template <int kMaxIn>
-    bool pointInConvexPolygon(
-        CCPoint const& pt, CCPoint const (&poly)[kMaxIn], int n,
+    inline int computeBoxMinkowskiHull(
+        CCPoint const* base, int baseCount,
+        float hw, float hh,
+        CCPoint* outHull
+    ) {
+        if (baseCount < 3) return 0;
+        if (hw < 0.0001f && hh < 0.0001f) {
+            return convexHullPts(base, baseCount, outHull, 16);
+        }
+        CCPoint pts[32];
+        int n = 0;
+        int lim = std::min(baseCount, 8);
+        for (int i = 0; i < lim; i++) {
+            float bx = base[i].x;
+            float by = base[i].y;
+            pts[n++] = ccp(bx - hw, by - hh);
+            pts[n++] = ccp(bx + hw, by - hh);
+            pts[n++] = ccp(bx + hw, by + hh);
+            pts[n++] = ccp(bx - hw, by + hh);
+        }
+        return convexHullPts(pts, n, outHull, 16);
+    }
+
+    inline bool pointInConvexPolygon(
+        CCPoint const& pt, CCPoint const* poly, int n,
         float slack = 0.02f
     ) {
         if (n < 3) return false;
         float const slack2 = slack * slack;
         for (int i = 0; i < n; i++) {
             CCPoint const& a = poly[i];
-            CCPoint const& b = poly[(i + 1) % n];
+            CCPoint const& b = poly[(i + 1 == n) ? 0 : (i + 1)];
             float ex = b.x - a.x;
             float ey = b.y - a.y;
             float cross = ex * (pt.y - a.y) - ey * (pt.x - a.x);
@@ -390,33 +554,23 @@ namespace {
         return true;
     }
 
-    float distPointToSegment(CCPoint const& p, CCPoint const& a, CCPoint const& b) {
+    inline float distPointToSegmentSQ(CCPoint const& p, CCPoint const& a, CCPoint const& b) {
         float dx = b.x - a.x;
         float dy = b.y - a.y;
         float len2 = dx * dx + dy * dy;
-        if (len2 < 1e-9f) return ccpDistance(p, a);
-        float t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2;
-        t = std::clamp(t, 0.f, 1.f);
-        return ccpDistance(p, ccp(a.x + dx * t, a.y + dy * t));
+        if (len2 < 1e-9f) return ccpDistanceSQ(p, a);
+        float t = std::clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / len2, 0.f, 1.f);
+        float px = a.x + dx * t - p.x;
+        float py = a.y + dy * t - p.y;
+        return px * px + py * py;
     }
 
-    template <int kMaxIn>
-    float minEdgeDistance(CCPoint const& pt, CCPoint const (&poly)[kMaxIn], int n) {
-        float best = 1e9f;
+    inline float minEdgeDistance(CCPoint const& pt, CCPoint const* poly, int n) {
+        float best2 = 1e18f;
         for (int i = 0; i < n; i++) {
-            best = std::min(best, distPointToSegment(pt, poly[i], poly[(i + 1) % n]));
+            best2 = std::min(best2, distPointToSegmentSQ(pt, poly[i], poly[(i + 1 == n) ? 0 : (i + 1)]));
         }
-        return best;
-    }
-
-    inline void pushTriangle(
-        std::vector<ColorVert>& buf,
-        CCPoint const& a, CCPoint const& b, CCPoint const& c,
-        ccColor4B col
-    ) {
-        buf.push_back({ a.x, a.y, col.r, col.g, col.b, col.a });
-        buf.push_back({ b.x, b.y, col.r, col.g, col.b, col.a });
-        buf.push_back({ c.x, c.y, col.r, col.g, col.b, col.a });
+        return std::sqrt(best2);
     }
 
     inline void pushQuad(
@@ -425,12 +579,32 @@ namespace {
         ccColor4B col
     ) {
         if (maxX <= minX || maxY <= minY) return;
-        buf.push_back({ minX, minY, col.r, col.g, col.b, col.a });
-        buf.push_back({ maxX, minY, col.r, col.g, col.b, col.a });
-        buf.push_back({ maxX, maxY, col.r, col.g, col.b, col.a });
-        buf.push_back({ minX, minY, col.r, col.g, col.b, col.a });
-        buf.push_back({ maxX, maxY, col.r, col.g, col.b, col.a });
-        buf.push_back({ minX, maxY, col.r, col.g, col.b, col.a });
+        size_t const oldSize = buf.size();
+        buf.resize(oldSize + 6);
+        ColorVert* v = buf.data() + oldSize;
+        v[0] = { minX, minY, col.r, col.g, col.b, col.a };
+        v[1] = { maxX, minY, col.r, col.g, col.b, col.a };
+        v[2] = { maxX, maxY, col.r, col.g, col.b, col.a };
+        v[3] = { minX, minY, col.r, col.g, col.b, col.a };
+        v[4] = { maxX, maxY, col.r, col.g, col.b, col.a };
+        v[5] = { minX, maxY, col.r, col.g, col.b, col.a };
+    }
+
+    // Полая прямоугольная рамка (4 непересекающиеся полосы) — используется без stencil
+    inline void pushHollowQuad(
+        std::vector<ColorVert>& buf,
+        float ox0, float oy0, float ox1, float oy1,
+        float ix0, float iy0, float ix1, float iy1,
+        ccColor4B col
+    ) {
+        if (ix0 >= ix1 || iy0 >= iy1) {
+            pushQuad(buf, ox0, oy0, ox1, oy1, col);
+            return;
+        }
+        pushQuad(buf, ox0, oy0, ox1, iy0, col);
+        pushQuad(buf, ox0, iy1, ox1, oy1, col);
+        pushQuad(buf, ox0, iy0, ix0, iy1, col);
+        pushQuad(buf, ix1, iy0, ox1, iy1, col);
     }
 
     inline void pushConvexFan(
@@ -438,23 +612,246 @@ namespace {
         CCPoint const* poly, int count,
         ccColor4B col
     ) {
+        if (count < 3) return;
+        size_t const triCount = static_cast<size_t>(count - 2);
+        size_t const oldSize = buf.size();
+        buf.resize(oldSize + triCount * 3);
+        ColorVert* v = buf.data() + oldSize;
+        ColorVert const v0{ poly[0].x, poly[0].y, col.r, col.g, col.b, col.a };
         for (int i = 1; i + 1 < count; i++) {
-            pushTriangle(buf, poly[0], poly[i], poly[i + 1], col);
+            v[0] = v0;
+            v[1] = { poly[i].x,     poly[i].y,     col.r, col.g, col.b, col.a };
+            v[2] = { poly[i + 1].x, poly[i + 1].y, col.r, col.g, col.b, col.a };
+            v += 3;
+        }
+    }
+
+    // Вычисление внутреннего смещённого CCW-полигона для полой обводки без stencil
+    inline void computeInwardInsetPoly(
+        CCPoint const* outer, int n, float ow, CCPoint* inset
+    ) {
+        CCPoint centroid = ccp(0.f, 0.f);
+        for (int i = 0; i < n; i++) {
+            centroid.x += outer[i].x;
+            centroid.y += outer[i].y;
+        }
+        float const invN = 1.f / static_cast<float>(n);
+        centroid.x *= invN;
+        centroid.y *= invN;
+
+        CCPoint normals[16];
+        for (int i = 0; i < n; i++) {
+            CCPoint const& a = outer[i];
+            CCPoint const& b = outer[(i + 1 == n) ? 0 : (i + 1)];
+            float dx = b.x - a.x;
+            float dy = b.y - a.y;
+            float len2 = dx * dx + dy * dy;
+            if (len2 > 1e-8f) {
+                float inv = 1.f / std::sqrt(len2);
+                normals[i] = ccp(-dy * inv, dx * inv);
+            } else {
+                normals[i] = ccp(0.f, 0.f);
+            }
+        }
+
+        for (int i = 0; i < n; i++) {
+            CCPoint const& nPrev = normals[(i == 0) ? (n - 1) : (i - 1)];
+            CCPoint const& nCur  = normals[i];
+            float mx = nPrev.x + nCur.x;
+            float my = nPrev.y + nCur.y;
+            float denom = std::max(0.35f, 1.f + (nPrev.x * nCur.x + nPrev.y * nCur.y));
+            float offX = mx * (ow / denom);
+            float offY = my * (ow / denom);
+
+            // Не даём вершине уйти за центр полигона
+            float toCx = centroid.x - outer[i].x;
+            float toCy = centroid.y - outer[i].y;
+            float maxD2 = (toCx * toCx + toCy * toCy) * 0.72f;
+            float offD2 = offX * offX + offY * offY;
+            if (offD2 > maxD2 && offD2 > 1e-8f) {
+                float s = std::sqrt(maxD2 / offD2);
+                offX *= s;
+                offY *= s;
+            }
+            inset[i] = ccp(outer[i].x + offX, outer[i].y + offY);
+        }
+    }
+
+    inline void pushHollowConvexRing(
+        std::vector<ColorVert>& buf,
+        CCPoint const* outer, CCPoint const* inner, int n,
+        ccColor4B col
+    ) {
+        if (n < 3) return;
+        size_t const oldSize = buf.size();
+        buf.resize(oldSize + static_cast<size_t>(n) * 6);
+        ColorVert* v = buf.data() + oldSize;
+        for (int i = 0; i < n; i++) {
+            int j = (i + 1 == n) ? 0 : (i + 1);
+            ColorVert o0{ outer[i].x, outer[i].y, col.r, col.g, col.b, col.a };
+            ColorVert o1{ outer[j].x, outer[j].y, col.r, col.g, col.b, col.a };
+            ColorVert i1{ inner[j].x, inner[j].y, col.r, col.g, col.b, col.a };
+            ColorVert i0{ inner[i].x, inner[i].y, col.r, col.g, col.b, col.a };
+            v[0] = o0; v[1] = o1; v[2] = i1;
+            v[3] = o0; v[4] = i1; v[5] = i0;
+            v += 6;
+        }
+    }
+
+    inline void pickCircleTable(float radius, float const*& cs, float const*& sn, int& segs) {
+        auto const& lut = getLUT();
+        if (radius < 14.f) {
+            cs = lut.cos12.data();
+            sn = lut.sin12.data();
+            segs = TrigLUT::kSegSmall;
+        } else if (radius < 42.f) {
+            cs = lut.cos16.data();
+            sn = lut.sin16.data();
+            segs = TrigLUT::kSegMed;
+        } else {
+            cs = lut.cos24.data();
+            sn = lut.sin24.data();
+            segs = TrigLUT::kSegLarge;
+        }
+    }
+
+    inline void emitFilledCircle(
+        std::vector<ColorVert>& buf,
+        CCPoint center, float radius,
+        ccColor4B col
+    ) {
+        if (radius <= 0.01f || !isFinitePoint(center) || !std::isfinite(radius)) return;
+        float const* cs = nullptr;
+        float const* sn = nullptr;
+        int segs = 0;
+        pickCircleTable(radius, cs, sn, segs);
+        size_t const oldSize = buf.size();
+        buf.resize(oldSize + static_cast<size_t>(segs) * 3);
+        ColorVert* v = buf.data() + oldSize;
+        ColorVert const vc{ center.x, center.y, col.r, col.g, col.b, col.a };
+        for (int i = 0; i < segs; i++) {
+            v[0] = vc;
+            v[1] = { center.x + cs[i]     * radius, center.y + sn[i]     * radius, col.r, col.g, col.b, col.a };
+            v[2] = { center.x + cs[i + 1] * radius, center.y + sn[i + 1] * radius, col.r, col.g, col.b, col.a };
+            v += 3;
+        }
+    }
+
+    inline void emitHollowCircle(
+        std::vector<ColorVert>& buf,
+        CCPoint center, float innerR, float outerR,
+        ccColor4B col
+    ) {
+        if (outerR <= 0.01f || !isFinitePoint(center)) return;
+        if (innerR <= 0.01f) {
+            emitFilledCircle(buf, center, outerR, col);
+            return;
+        }
+        float const* cs = nullptr;
+        float const* sn = nullptr;
+        int segs = 0;
+        pickCircleTable(outerR, cs, sn, segs);
+        size_t const oldSize = buf.size();
+        buf.resize(oldSize + static_cast<size_t>(segs) * 6);
+        ColorVert* v = buf.data() + oldSize;
+        for (int i = 0; i < segs; i++) {
+            ColorVert o0{ center.x + cs[i]     * outerR, center.y + sn[i]     * outerR, col.r, col.g, col.b, col.a };
+            ColorVert o1{ center.x + cs[i + 1] * outerR, center.y + sn[i + 1] * outerR, col.r, col.g, col.b, col.a };
+            ColorVert i1{ center.x + cs[i + 1] * innerR, center.y + sn[i + 1] * innerR, col.r, col.g, col.b, col.a };
+            ColorVert i0{ center.x + cs[i]     * innerR, center.y + sn[i]     * innerR, col.r, col.g, col.b, col.a };
+            v[0] = o0; v[1] = o1; v[2] = i1;
+            v[3] = o0; v[4] = i1; v[5] = i0;
+            v += 6;
+        }
+    }
+
+    // Непересекающийся скруглённый прямоугольник (в 4-6 раз меньше треугольников, чем 4 полных круга!)
+    inline void emitFilledRoundedBox(
+        std::vector<ColorVert>& buf,
+        CCPoint c, float hw, float hh, float r,
+        ccColor4B col
+    ) {
+        pushQuad(buf, c.x - hw, c.y - hh, c.x + hw, c.y + hh, col);
+        if (r <= 0.01f) return;
+        pushQuad(buf, c.x - hw,     c.y + hh,     c.x + hw,     c.y + hh + r, col);
+        pushQuad(buf, c.x - hw,     c.y - hh - r, c.x + hw,     c.y - hh,     col);
+        pushQuad(buf, c.x - hw - r, c.y - hh,     c.x - hw,     c.y + hh,     col);
+        pushQuad(buf, c.x + hw,     c.y - hh,     c.x + hw + r, c.y + hh,     col);
+
+        auto const& lut = getLUT();
+        constexpr int qSeg = TrigLUT::kSegMed / 4; // 4 сегмента на четверть -> 16 на весь круг
+        CCPoint corners[4] = {
+            ccp(c.x + hw, c.y + hh),
+            ccp(c.x - hw, c.y + hh),
+            ccp(c.x - hw, c.y - hh),
+            ccp(c.x + hw, c.y - hh)
+        };
+        size_t const oldSize = buf.size();
+        buf.resize(oldSize + static_cast<size_t>(TrigLUT::kSegMed) * 3);
+        ColorVert* v = buf.data() + oldSize;
+        for (int q = 0; q < 4; q++) {
+            ColorVert const vc{ corners[q].x, corners[q].y, col.r, col.g, col.b, col.a };
+            int base = q * qSeg;
+            for (int k = 0; k < qSeg; k++) {
+                int i = base + k;
+                v[0] = vc;
+                v[1] = { corners[q].x + lut.cos16[i]     * r, corners[q].y + lut.sin16[i]     * r, col.r, col.g, col.b, col.a };
+                v[2] = { corners[q].x + lut.cos16[i + 1] * r, corners[q].y + lut.sin16[i + 1] * r, col.r, col.g, col.b, col.a };
+                v += 3;
+            }
+        }
+    }
+
+    inline void emitHollowRoundedBox(
+        std::vector<ColorVert>& buf,
+        CCPoint c, float hw, float hh, float innerR, float outerR,
+        ccColor4B col
+    ) {
+        if (outerR <= 0.01f) return;
+        float ir = std::max(0.f, innerR);
+        pushQuad(buf, c.x - hw,          c.y + hh + ir,     c.x + hw,          c.y + hh + outerR, col);
+        pushQuad(buf, c.x - hw,          c.y - hh - outerR, c.x + hw,          c.y - hh - ir,     col);
+        pushQuad(buf, c.x - hw - outerR, c.y - hh,          c.x - hw - ir,     c.y + hh,          col);
+        pushQuad(buf, c.x + hw + ir,     c.y - hh,          c.x + hw + outerR, c.y + hh,          col);
+
+        auto const& lut = getLUT();
+        constexpr int qSeg = TrigLUT::kSegMed / 4;
+        CCPoint corners[4] = {
+            ccp(c.x + hw, c.y + hh),
+            ccp(c.x - hw, c.y + hh),
+            ccp(c.x - hw, c.y - hh),
+            ccp(c.x + hw, c.y - hh)
+        };
+        size_t const oldSize = buf.size();
+        buf.resize(oldSize + static_cast<size_t>(TrigLUT::kSegMed) * 6);
+        ColorVert* v = buf.data() + oldSize;
+        for (int q = 0; q < 4; q++) {
+            int base = q * qSeg;
+            for (int k = 0; k < qSeg; k++) {
+                int i = base + k;
+                ColorVert o0{ corners[q].x + lut.cos16[i]     * outerR, corners[q].y + lut.sin16[i]     * outerR, col.r, col.g, col.b, col.a };
+                ColorVert o1{ corners[q].x + lut.cos16[i + 1] * outerR, corners[q].y + lut.sin16[i + 1] * outerR, col.r, col.g, col.b, col.a };
+                ColorVert i1{ corners[q].x + lut.cos16[i + 1] * ir,     corners[q].y + lut.sin16[i + 1] * ir,     col.r, col.g, col.b, col.a };
+                ColorVert i0{ corners[q].x + lut.cos16[i]     * ir,     corners[q].y + lut.sin16[i]     * ir,     col.r, col.g, col.b, col.a };
+                v[0] = o0; v[1] = o1; v[2] = i1;
+                v[3] = o0; v[4] = i1; v[5] = i0;
+                v += 6;
+            }
         }
     }
 
     struct ZonePalette {
         ccColor4B fill;
         ccColor4B out;
-        ccColor4B lethal;
-        ccColor4B walk;
+        ccColor3B lethalRGB;
+        ccColor3B walkRGB;
     };
 
     bool convexPolysOverlap(CCPoint const* A, int na, CCPoint const* B, int nb) {
         auto separated = [](CCPoint const* P, int np, CCPoint const* Q, int nq) {
             for (int i = 0; i < np; i++) {
                 CCPoint const& a = P[i];
-                CCPoint const& b = P[(i + 1) % np];
+                CCPoint const& b = P[(i + 1 == np) ? 0 : (i + 1)];
                 float ax = -(b.y - a.y);
                 float ay = (b.x - a.x);
                 float minP = 1e9f, maxP = -1e9f;
@@ -476,76 +873,7 @@ namespace {
         return !separated(A, na, B, nb) && !separated(B, nb, A, na);
     }
 
-    template <int kMaxBase, int kMaxOff>
-    void emitMinkowskiOffsets(
-        std::vector<ColorVert>& buf,
-        CCPoint const (&base)[kMaxBase], int baseCount,
-        CCPoint const (&offs)[kMaxOff], int offCount,
-        ccColor4B col,
-        CCPoint* outHull = nullptr,
-        int* outHullCount = nullptr
-    ) {
-        if (baseCount < 1 || offCount < 1) return;
-        CCPoint pts[32];
-        int n = 0;
-        for (int i = 0; i < baseCount && i < kMaxBase; i++) {
-            for (int j = 0; j < offCount && j < kMaxOff; j++) {
-                if (n >= 32) break;
-                pts[n++] = ccp(base[i].x + offs[j].x, base[i].y + offs[j].y);
-            }
-        }
-        CCPoint hull[16];
-        int k = convexHull<32>(pts, n, hull, 16);
-        if (outHull && outHullCount) {
-            for (int i = 0; i < k; i++) outHull[i] = hull[i];
-            *outHullCount = k;
-        }
-        if (k >= 3) {
-            pushConvexFan(buf, hull, k, col);
-        }
-    }
-
-    template <int kMaxBase>
-    void emitBoxMinkowski(
-        std::vector<ColorVert>& buf,
-        CCPoint const (&base)[kMaxBase], int baseCount,
-        float hw, float hh,
-        ccColor4B col,
-        CCPoint* outHull = nullptr,
-        int* outHullCount = nullptr
-    ) {
-        if (hw < 0.0001f && hh < 0.0001f) {
-            if (outHull && outHullCount) {
-                int k = std::min(baseCount, 16);
-                for (int i = 0; i < k; i++) outHull[i] = base[i];
-                *outHullCount = k;
-            }
-            pushConvexFan(buf, base, baseCount, col);
-            return;
-        }
-        CCPoint offs[4] = {
-            ccp(-hw, -hh), ccp(hw, -hh), ccp(hw, hh), ccp(-hw, hh)
-        };
-        emitMinkowskiOffsets(buf, base, baseCount, offs, 4, col, outHull, outHullCount);
-    }
-
-    void emitFilledCircle(
-        std::vector<ColorVert>& buf,
-        CCPoint center, float radius,
-        ccColor4B col
-    ) {
-        if (radius <= 0.01f || !isFinitePoint(center) || !std::isfinite(radius)) return;
-        auto const& lut = getLUT();
-        constexpr int N = TrigLUT::kCircleSegs;
-        for (int i = 0; i < N; i++) {
-            int j = (i + 1) % N;
-            CCPoint p1 = ccp(center.x + lut.circleCos[i] * radius, center.y + lut.circleSin[i] * radius);
-            CCPoint p2 = ccp(center.x + lut.circleCos[j] * radius, center.y + lut.circleSin[j] * radius);
-            pushTriangle(buf, center, p1, p2, col);
-        }
-    }
-
-    bool getObjectHitboxCorners(GameObject* obj, CCPoint out[4]) {
+    bool getObjectHitboxCorners(GameObject* obj, CCRect const& r, CCPoint out[4]) {
         if (!obj) return false;
         if (checkShouldUseOuterOb(obj)) {
             CCPoint obb[4];
@@ -555,7 +883,6 @@ namespace {
             }
             return false;
         }
-        CCRect r = obj->getObjectRect();
         CCPoint bl = ccp(r.getMinX(), r.getMinY());
         CCPoint br = ccp(r.getMaxX(), r.getMinY());
         CCPoint tr = ccp(r.getMaxX(), r.getMaxY());
@@ -570,7 +897,7 @@ namespace {
         return isValidQuad(out);
     }
 
-    void getSlopeTriangle(GameObject* obj, CCPoint out[3]) {
+    void getSlopeTriangle(GameObject* obj, CCRect const& r, CCPoint out[3]) {
         bool fx = obj->isFlipX();
         bool fy = obj->isFlipY();
 
@@ -606,7 +933,6 @@ namespace {
             }
         }
 
-        CCRect r = obj->getObjectRect();
         CCPoint bl = ccp(r.getMinX(), r.getMinY());
         CCPoint br = ccp(r.getMaxX(), r.getMinY());
         CCPoint tr = ccp(r.getMaxX(), r.getMaxY());
@@ -624,7 +950,7 @@ namespace {
         }
 
         CCPoint corners[4]{};
-        if (!getObjectHitboxCorners(obj, corners)) {
+        if (!getObjectHitboxCorners(obj, r, corners)) {
             corners[0] = bl; corners[1] = br; corners[2] = tr; corners[3] = tl;
         }
         if (!fx && !fy)      { out[0] = corners[0]; out[1] = corners[1]; out[2] = corners[2]; }
@@ -633,15 +959,22 @@ namespace {
         else                 { out[0] = corners[3]; out[1] = corners[2]; out[2] = corners[0]; }
     }
 
-    enum class ObjKind {
-        None,
-        Hazard,
-        Solid,
-        SlopeHazard,
-        SlopeSolid,
-        Orb,
-        Interactive,
-        EditorTriggerBox
+    enum class ObjKind : uint8_t {
+        None = 0,
+        Hazard = 1,
+        Solid = 2,
+        SlopeHazard = 3,
+        SlopeSolid = 4,
+        Orb = 5,
+        Interactive = 6,
+        EditorTriggerBox = 7
+    };
+
+    enum class ShapeType : uint8_t {
+        Rect = 0,
+        Circle = 1,
+        OBB = 2,
+        Slope = 3
     };
 
     inline bool isSpeedPortalID(int id) {
@@ -652,17 +985,14 @@ namespace {
         return id == 1755 || id == 1813 || id == 1829 || id == 1859 || id == 2866;
     }
 
-    inline bool isAlwaysNonHitboxType(int type) {
-        return type == 7 || type == 39 || type == 45;
-    }
-
-    ObjKind classifyObject(GameObject* obj, bool isEditor, ModConfig const& cfg) {
+    // Классификация без привязки к фильтрам cfg (чтобы кешировать на уровне и мгновенно переключать фильтры)
+    inline ObjKind classifyObjectBase(GameObject* obj, bool isEditor) {
         int id = obj->m_objectID;
         int type = static_cast<int>(obj->m_objectType);
         if (isSpeedPortalID(id)) {
-            return cfg.showInteractive ? ObjKind::Interactive : ObjKind::None;
+            return ObjKind::Interactive;
         }
-        if (type == 7) return ObjKind::None;
+        if (type == 7 || type == 21 || type == 39 || type == 45) return ObjKind::None;
         if (checkNoTouch(obj)) return ObjKind::None;
         switch (type) {
             case 2:
@@ -670,59 +1000,91 @@ namespace {
                 return ObjKind::Hazard;
             case 25:
                 if (checkSlopeHazard(obj)) return ObjKind::SlopeHazard;
-                if (!cfg.showSolids || checkPassable(obj)) return ObjKind::None;
+                if (checkPassable(obj)) return ObjKind::None;
                 return ObjKind::SlopeSolid;
             case 0:
-                if (!cfg.showSolids || checkPassable(obj)) return ObjKind::None;
+                if (checkPassable(obj)) return ObjKind::None;
                 return ObjKind::Solid;
             case 11: case 12: case 29: case 32: case 35:
             case 36: case 37: case 38: case 43: case 46:
-                return cfg.showOrbs ? ObjKind::Orb : ObjKind::None;
+                return ObjKind::Orb;
             case 3:  case 4:  case 5:  case 6:  case 8:  case 9:
             case 10: case 13: case 14: case 15: case 16: case 17:
             case 18: case 19: case 22: case 23: case 24: case 26:
             case 27: case 28: case 30: case 31: case 33: case 34:
             case 41: case 42: case 44:
-                return cfg.showInteractive ? ObjKind::Interactive : ObjKind::None;
-            case 21:
-            case 39:
-            case 45:
-                return ObjKind::None;
+                return ObjKind::Interactive;
             case 20:
             case 40:
-                if (!isEditor || !cfg.showInteractive) return ObjKind::None;
+                if (!isEditor) return ObjKind::None;
                 if (isSpecialModifierBlockID(id) || checkTouchTriggered(obj)) {
                     return ObjKind::Interactive;
                 }
                 return ObjKind::EditorTriggerBox;
             default:
-                if (isEditor && cfg.showInteractive && checkIsTrigger(obj)) {
+                if (isEditor && checkIsTrigger(obj)) {
                     return checkTouchTriggered(obj) ? ObjKind::Interactive : ObjKind::EditorTriggerBox;
                 }
                 return ObjKind::None;
         }
     }
 
-    struct WaveSolidItem {
-        GameObject* obj;
-        ObjKind kind;
-        float x0, y0, x1, y1;
-        bool stacked = false;
+    inline uint32_t buildKindMask(ModConfig const& cfg) {
+        uint32_t mask = (1u << static_cast<uint8_t>(ObjKind::Hazard)) |
+                        (1u << static_cast<uint8_t>(ObjKind::SlopeHazard));
+        if (cfg.showSolids) {
+            mask |= (1u << static_cast<uint8_t>(ObjKind::Solid)) |
+                    (1u << static_cast<uint8_t>(ObjKind::SlopeSolid));
+        }
+        if (cfg.showOrbs) {
+            mask |= (1u << static_cast<uint8_t>(ObjKind::Orb));
+        }
+        if (cfg.showInteractive) {
+            mask |= (1u << static_cast<uint8_t>(ObjKind::Interactive)) |
+                    (1u << static_cast<uint8_t>(ObjKind::EditorTriggerBox));
+        }
+        return mask;
+    }
+
+    struct HullCacheSlot {
+        float exHW = -1.f;
+        float exHH = -1.f;
+        float ow = -1.f;
+        bool hasInner = false;
+        uint8_t nOuter = 0;
+        uint8_t nInner = 0;
+        CCPoint outer[16];
+        CCPoint inner[16];
     };
 
-    int zoneShapePoly(GameObject* obj, ObjKind kind, CCPoint* out) {
-        if (kind == ObjKind::SlopeSolid) {
-            getSlopeTriangle(obj, out);
-            return 3;
-        }
-        if (getObjectHitboxCorners(obj, out)) return 4;
-        CCRect r = obj->getObjectRect();
-        out[0] = ccp(r.getMinX(), r.getMinY());
-        out[1] = ccp(r.getMaxX(), r.getMinY());
-        out[2] = ccp(r.getMaxX(), r.getMaxY());
-        out[3] = ccp(r.getMinX(), r.getMaxY());
-        return 4;
-    }
+    struct StaticPolyEntry {
+        CCPoint base[4];
+        uint8_t nBase = 0;
+        HullCacheSlot slots[2]; // [0] = P1, [1] = P2 (асимметричный дуал)
+    };
+
+    struct StaticSpatialItem {
+        GameObject* obj = nullptr;
+        float minX = 0.f, minY = 0.f, maxX = 0.f, maxY = 0.f;
+        float cx = 0.f, cy = 0.f;
+        float radius = 0.f;
+        ObjKind kind = ObjKind::None;
+        ShapeType shape = ShapeType::Rect;
+        uint32_t polyIdx = 0;
+    };
+
+    struct WaveSolidItem {
+        GameObject* obj = nullptr;
+        ObjKind kind = ObjKind::Solid;
+        ShapeType shape = ShapeType::Rect;
+        float minX = 0.f, minY = 0.f, maxX = 0.f, maxY = 0.f;
+        float cx = 0.f, cy = 0.f, radius = 0.f;
+        CCPoint poly[4]{};
+        uint8_t nPoly = 0;
+        bool isAxisRect = true;
+        bool stacked = false;
+        int32_t staticPolyIdx = -1;
+    };
 
     struct PlayerMorphState {
         bool initialized = false;
@@ -755,7 +1117,7 @@ namespace {
             float maxHistory
         ) {
             if (!isFinitePoint(center)) return;
-            if (needBreak || trailHead >= trail.size() || ccpDistanceSQ(center, trail.back().pos) > 0.20f) {
+            if (needBreak || trailHead >= trail.size() || ccpDistanceSQ(center, trail.back().pos) > 0.45f) {
                 if (!unlimitedTrail || trail.size() < 200000) {
                     trail.push_back({ center, trailClock, needBreak });
                 }
@@ -860,14 +1222,16 @@ namespace {
         float& outHW,
         float& outHH
     ) {
-        if (kind == ObjKind::Solid) {
+        if (kind == ObjKind::EditorTriggerBox) {
+            outHW = 0.f;
+            outHH = 0.f;
+        } else if (kind == ObjKind::Solid) {
             outHW = st.solidHW;
             outHH = st.solidHH;
         } else if (kind == ObjKind::SlopeSolid && (st.isWave || st.isSpider)) {
             outHW = st.solidHW;
             outHH = st.solidHH;
-        } else if (kind == ObjKind::Orb || kind == ObjKind::Interactive ||
-                   kind == ObjKind::EditorTriggerBox) {
+        } else if (kind == ObjKind::Orb || kind == ObjKind::Interactive) {
             outHW = st.interHW;
             outHH = st.interHH;
         } else {
@@ -876,10 +1240,60 @@ namespace {
         }
     }
 
+    inline bool queryCurrentFramebufferStencil(GLint& outBits) {
+        outBits = 0;
+        if (glIsEnabled(GL_STENCIL_TEST)) {
+            return false;
+        }
+#if defined(GL_FRAMEBUFFER_BINDING) && defined(GL_STENCIL_ATTACHMENT) && defined(GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE)
+        GLint boundFBO = 0;
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &boundFBO);
+        if (boundFBO == 0) {
+            static GLint s_defaultStencilBits = -1;
+            if (s_defaultStencilBits < 0) {
+                glGetIntegerv(GL_STENCIL_BITS, &s_defaultStencilBits);
+            }
+            outBits = s_defaultStencilBits;
+            return outBits > 0;
+        }
+        GLint attachType = GL_NONE;
+        glGetFramebufferAttachmentParameteriv(
+            GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
+            GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &attachType
+        );
+        if (attachType == GL_NONE) {
+            return false;
+        }
+#ifdef GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE
+        GLint fboStencilBits = 0;
+        glGetFramebufferAttachmentParameteriv(
+            GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
+            GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE, &fboStencilBits
+        );
+        outBits = (fboStencilBits > 0) ? fboStencilBits : 8;
+#else
+        outBits = 8;
+#endif
+        return outBits > 0;
+#else
+        static GLint s_defaultStencilBits = -1;
+        if (s_defaultStencilBits < 0) {
+            glGetIntegerv(GL_STENCIL_BITS, &s_defaultStencilBits);
+        }
+        outBits = s_defaultStencilBits;
+        return outBits > 0;
+#endif
+    }
+
+    class IHOverlayNode;
+    GJBaseGameLayer* g_lastLayer = nullptr;
+    IHOverlayNode* g_lastOverlay = nullptr;
+
     class IHOverlayNode : public CCNode {
     public:
         GJBaseGameLayer* m_gameLayer = nullptr;
         ModConfig m_cfg;
+        uint32_t m_cfgGen = 0;
         PlayerMorphState m_p1State;
         PlayerMorphState m_p2State;
         bool m_playersHiddenByMod = false;
@@ -892,8 +1306,11 @@ namespace {
         std::vector<ColorVert> m_fgVerts;
         std::vector<ColorVert> m_hotVerts;
         std::vector<ColorVert> m_gpuVerts;
+        size_t m_curZoneVerts = 0;
         GLuint m_vbo = 0;
-        size_t m_vboCapBytes = 0;
+
+        bool m_useStencil = false;
+        GLint m_stencilBits = 0;
 
         float m_hotClock = 0.f;
         bool m_deathLogArmed = false;
@@ -903,45 +1320,19 @@ namespace {
         int m_deathLogObjID = 0;
         int m_deathLogKind = 0;
 
-        enum class HotShape : int { None = 0, Poly = 1, Disk = 2, Legacy = 3 };
-
-        struct ZoneCacheEntry {
-            std::vector<ColorVert> fill;
-            std::vector<ColorVert> outline;
-            HotShape shape = HotShape::None;
-            CCPoint poly[16];
-            int nPoly = 0;
-            CCPoint center;
-            float radius = 0.f;
-            float legHW = 0.f, legHH = 0.f;
-            float x = 0.f, y = 0.f, rotX = 0.f, rotY = 0.f, sx = 0.f, sy = 0.f;
-            bool fx = false, fy = false, disabled = false, fixRadius = false;
-            bool wave = false, spider = false, stacked = false;
-            float exHW = 0.f, exHH = 0.f;
-            int objID = 0, objType = 0, slopeDir = -1;
-            int kind = -1, layer = -1;
-            uint32_t cfgVer = 0;
-            uint32_t lastFrame = 0;
-        };
-
-        std::unordered_map<uint64_t, ZoneCacheEntry> m_zoneCache;
         std::vector<WaveSolidItem> m_waveSolids;
-        uint32_t m_frameNo = 0;
 
-        struct StaticSpatialItem {
-            GameObject* obj;
-            float x;
-            float y;
-        };
         static constexpr float kBucketSize = 128.f;
         bool m_spatialBuilt = false;
         bool m_spatialWasEditMode = false;
+        bool m_spatialWasEditor = false;
         unsigned int m_spatialObjCount = 0;
         CCArray* m_spatialObjectsPtr = nullptr;
         int m_minBucket = 0;
         int m_numBuckets = 0;
         std::vector<uint32_t> m_bucketOffsets;
         std::vector<StaticSpatialItem> m_staticItems;
+        std::vector<StaticPolyEntry> m_staticPolys;
         std::vector<GameObject*> m_dynamicItems;
 
         static IHOverlayNode* create(GJBaseGameLayer* layer) {
@@ -954,19 +1345,32 @@ namespace {
             return nullptr;
         }
 
+        void syncConfigIfNeeded(bool force = false) {
+            uint32_t gen = g_settingsGeneration.load(std::memory_order_relaxed);
+            if (!force && gen == m_cfgGen) {
+                if (g_hasSettingListener) return;
+                if ((CCDirector::sharedDirector()->getTotalFrames() % 60) != 0) return;
+            }
+            m_cfg.reload();
+            m_cfgGen = gen;
+        }
+
         bool initWithLayer(GJBaseGameLayer* layer) {
             if (!CCNode::init()) return false;
             m_gameLayer = layer;
-            m_cfg.reload();
+            g_lastLayer = layer;
+            g_lastOverlay = this;
+            syncConfigIfNeeded(true);
+
             for (int i = 0; i < LayerCount; i++) {
-                m_fillVerts[i].reserve(4096);
-                m_outlineVerts[i].reserve(4096);
+                m_fillVerts[i].reserve(2048);
+                m_outlineVerts[i].reserve(2048);
             }
-            m_fgVerts.reserve(2048);
-            m_hotVerts.reserve(2048);
-            m_gpuVerts.reserve(32768);
-            m_zoneCache.reserve(2048);
-            m_waveSolids.reserve(512);
+            m_fgVerts.reserve(1024);
+            m_hotVerts.reserve(512);
+            m_gpuVerts.reserve(16384);
+            m_waveSolids.reserve(256);
+
             if (typeinfo_cast<LevelEditorLayer*>(layer) && g_savedTrail.pendingRestore) {
                 m_p1State.trail = std::move(g_savedTrail.p1);
                 m_p1State.trailHead = 0;
@@ -986,15 +1390,18 @@ namespace {
 
         void cleanup() override {
             this->unscheduleUpdate();
+            if (g_lastOverlay == this) {
+                g_lastLayer = nullptr;
+                g_lastOverlay = nullptr;
+            }
             if (m_vbo != 0) {
                 glDeleteBuffers(1, &m_vbo);
                 m_vbo = 0;
-                m_vboCapBytes = 0;
             }
             m_gameLayer = nullptr;
-            m_zoneCache.clear();
             m_waveSolids.clear();
             m_staticItems.clear();
+            m_staticPolys.clear();
             m_dynamicItems.clear();
             m_bucketOffsets.clear();
             CCNode::cleanup();
@@ -1033,19 +1440,25 @@ namespace {
             }
         }
 
+        static inline void setSpriteOpacityIfNeeded(CCNodeRGBA* node, GLubyte alpha) {
+            if (node && node->getOpacity() != alpha) {
+                node->setOpacity(alpha);
+            }
+        }
+
         void setPlayerVisibility(PlayerObject* p, bool hide) {
             if (!p) return;
             GLubyte alpha = hide ? 0 : 255;
-            p->setOpacity(alpha);
-            if (p->m_iconSprite) p->m_iconSprite->setOpacity(alpha);
-            if (p->m_iconSpriteSecondary) p->m_iconSpriteSecondary->setOpacity(alpha);
-            if (p->m_iconSpriteWhitener) p->m_iconSpriteWhitener->setOpacity(alpha);
-            if (p->m_iconGlow) p->m_iconGlow->setOpacity(alpha);
-            if (p->m_vehicleSprite) p->m_vehicleSprite->setOpacity(alpha);
-            if (p->m_vehicleSpriteSecondary) p->m_vehicleSpriteSecondary->setOpacity(alpha);
-            if (p->m_vehicleGlow) p->m_vehicleGlow->setOpacity(alpha);
-            if (p->m_robotSprite) p->m_robotSprite->setOpacity(alpha);
-            if (p->m_spiderSprite) p->m_spiderSprite->setOpacity(alpha);
+            setSpriteOpacityIfNeeded(p, alpha);
+            setSpriteOpacityIfNeeded(p->m_iconSprite, alpha);
+            setSpriteOpacityIfNeeded(p->m_iconSpriteSecondary, alpha);
+            setSpriteOpacityIfNeeded(p->m_iconSpriteWhitener, alpha);
+            setSpriteOpacityIfNeeded(p->m_iconGlow, alpha);
+            setSpriteOpacityIfNeeded(p->m_vehicleSprite, alpha);
+            setSpriteOpacityIfNeeded(p->m_vehicleSpriteSecondary, alpha);
+            setSpriteOpacityIfNeeded(p->m_vehicleGlow, alpha);
+            setSpriteOpacityIfNeeded(p->m_robotSprite, alpha);
+            setSpriteOpacityIfNeeded(p->m_spiderSprite, alpha);
         }
 
         void syncPlayerOpacity(bool shouldHide) {
@@ -1083,6 +1496,7 @@ namespace {
 
         void stepPlayers(float dt) {
             if (!m_gameLayer) return;
+            syncConfigIfNeeded();
             float safeDt = std::clamp(dt, 0.f, 0.05f);
             m_hotClock += safeDt;
             if (m_deathLogArmed) {
@@ -1156,7 +1570,7 @@ namespace {
             stepPlayers(dt);
         }
 
-        static CCPoint getPlayerDot(PlayerObject* p) {
+        static inline CCPoint getPlayerDot(PlayerObject* p) {
             if (!p) return ccp(0.f, 0.f);
             auto pr = p->getObjectRect();
             if (pr.size.width > 0.f && pr.size.height > 0.f) {
@@ -1165,15 +1579,7 @@ namespace {
             return p->getRealPosition();
         }
 
-        size_t totalZoneVerts() const {
-            size_t total = m_hotVerts.size();
-            for (int i = 0; i < LayerCount; i++) {
-                total += m_fillVerts[i].size() + m_outlineVerts[i].size();
-            }
-            return total;
-        }
-
-        void noteDeathLog(ZoneLayer layer, ObjKind kind, GameObject* obj, float edgeDist) {
+        inline void noteDeathLog(ZoneLayer layer, ObjKind kind, GameObject* obj, float edgeDist) {
             if (!m_cfg.deathLog || !m_deathLogArmed) return;
             int want = m_deathLogPlayer;
             bool matches =
@@ -1214,234 +1620,26 @@ namespace {
             m_deathLogArmed = false;
         }
 
-        void computeObjectZone(
-            GameObject* obj,
-            ObjKind kind,
-            ZoneLayer layer,
-            PlayerMorphState const& st,
-            bool fixRadius,
-            ZonePalette const& pal,
-            bool stackedWave,
-            ZoneCacheEntry& e
-        ) {
-            (void)layer;
-            auto& fillBuf = e.fill;
-            auto& outBuf  = e.outline;
-            ccColor4B fillCol = pal.fill;
-            ccColor4B outCol  = pal.out;
-            if ((kind == ObjKind::Solid || kind == ObjKind::SlopeSolid) && st.isWave) {
-                ccColor3B base = stackedWave
-                    ? ccColor3B{ pal.walk.r, pal.walk.g, pal.walk.b }
-                    : ccColor3B{ pal.lethal.r, pal.lethal.g, pal.lethal.b };
-                fillCol = ccColor4B{ base.r, base.g, base.b, pal.fill.a };
-                outCol = ccColor4B{
-                    static_cast<GLubyte>(std::min(255, base.r + 55)),
-                    static_cast<GLubyte>(std::min(255, base.g + 55)),
-                    static_cast<GLubyte>(std::min(255, base.b + 55)),
-                    pal.out.a
-                };
-            }
-            e.x = obj->getPositionX();
-            e.y = obj->getPositionY();
-            bool doOut = m_cfg.zoneOutline && m_cfg.outlineOpacity > 0 && m_cfg.outlineWidth > 0.01f;
-            bool isSlope = (kind == ObjKind::SlopeHazard || kind == ObjKind::SlopeSolid);
-            float exHW = 0.f, exHH = 0.f;
-            computeZoneExpansion(kind, st, exHW, exHH);
-            float ow = doOut ? std::min(m_cfg.outlineWidth, std::min(exHW, exHH) * 0.45f) : 0.f;
-
-            if (isSlope) {
-                CCPoint tri[3];
-                getSlopeTriangle(obj, tri);
-                CCPoint hull[16];
-                int nHull = 0;
-                float fillHW = std::max(0.f, exHW - ow);
-                float fillHH = std::max(0.f, exHH - ow);
-                if (doOut) {
-                    emitBoxMinkowski(outBuf, tri, 3, exHW, exHH, outCol, hull, &nHull);
-                    emitBoxMinkowski(fillBuf, tri, 3, fillHW, fillHH, fillCol);
-                } else {
-                    emitBoxMinkowski(fillBuf, tri, 3, exHW, exHH, fillCol, hull, &nHull);
-                }
-                captureHotRecordPoly(e, hull, nHull);
-                return;
-            }
-
-            float R = obj->getObjectRadius();
-            if (R > 0.f && std::isfinite(R)) {
-                CCPoint center = obj->getRealPosition();
-                if (!isFinitePoint(center)) return;
-                if (fixRadius) {
-                    float zoneR = R + 0.5f * (exHW + exHH);
-                    if (doOut) {
-                        emitFilledCircle(outBuf, center, zoneR, outCol);
-                        emitFilledCircle(fillBuf, center, std::max(0.f, zoneR - ow), fillCol);
-                    } else {
-                        emitFilledCircle(fillBuf, center, zoneR, fillCol);
-                    }
-                    e.shape = HotShape::Disk;
-                    e.center = center;
-                    e.radius = zoneR;
-                    return;
-                }
-                float fillR = std::max(0.f, R - ow);
-                e.shape = HotShape::Legacy;
-                e.center = center;
-                e.radius = R;
-                e.legHW = exHW;
-                e.legHH = exHH;
-                if (doOut) {
-                    for (int sx = -1; sx <= 1; sx += 2) {
-                        for (int sy = -1; sy <= 1; sy += 2) {
-                            emitFilledCircle(outBuf, ccp(center.x + sx * exHW, center.y + sy * exHH), R, outCol);
-                        }
-                    }
-                    pushQuad(outBuf,
-                        center.x - exHW - R, center.y - exHH,
-                        center.x + exHW + R, center.y + exHH, outCol);
-                    pushQuad(outBuf,
-                        center.x - exHW, center.y - exHH - R,
-                        center.x + exHW, center.y + exHH + R, outCol);
-
-                    for (int sx = -1; sx <= 1; sx += 2) {
-                        for (int sy = -1; sy <= 1; sy += 2) {
-                            emitFilledCircle(fillBuf, ccp(center.x + sx * exHW, center.y + sy * exHH), fillR, fillCol);
-                        }
-                    }
-                    pushQuad(fillBuf,
-                        center.x - exHW - fillR, center.y - exHH,
-                        center.x + exHW + fillR, center.y + exHH, fillCol);
-                    pushQuad(fillBuf,
-                        center.x - exHW, center.y - exHH - fillR,
-                        center.x + exHW, center.y + exHH + fillR, fillCol);
-                } else {
-                    for (int sx = -1; sx <= 1; sx += 2) {
-                        for (int sy = -1; sy <= 1; sy += 2) {
-                            emitFilledCircle(fillBuf, ccp(center.x + sx * exHW, center.y + sy * exHH), R, fillCol);
-                        }
-                    }
-                    pushQuad(fillBuf,
-                        center.x - exHW - R, center.y - exHH,
-                        center.x + exHW + R, center.y + exHH, fillCol);
-                    pushQuad(fillBuf,
-                        center.x - exHW, center.y - exHH - R,
-                        center.x + exHW, center.y + exHH + R, fillCol);
-                }
-                return;
-            }
-
-            if (checkShouldUseOuterOb(obj)) {
-                CCRect baseRect = obj->getObjectRect();
-                CCPoint obbCorners[4];
-                if (!tryGetObjectOBBCorners(obj, obbCorners) || !isValidQuad(obbCorners)) {
-                    obbCorners[0] = ccp(baseRect.getMinX(), baseRect.getMinY());
-                    obbCorners[1] = ccp(baseRect.getMaxX(), baseRect.getMinY());
-                    obbCorners[2] = ccp(baseRect.getMaxX(), baseRect.getMaxY());
-                    obbCorners[3] = ccp(baseRect.getMinX(), baseRect.getMaxY());
-                }
-                CCPoint solidHull[16];
-                int nSolidHull = 0;
-                float fillHW = std::max(0.f, exHW - ow);
-                float fillHH = std::max(0.f, exHH - ow);
-                if (doOut) {
-                    emitBoxMinkowski(outBuf, obbCorners, 4, exHW, exHH, outCol, solidHull, &nSolidHull);
-                    emitBoxMinkowski(fillBuf, obbCorners, 4, fillHW, fillHH, fillCol);
-                } else {
-                    emitBoxMinkowski(fillBuf, obbCorners, 4, exHW, exHH, fillCol, solidHull, &nSolidHull);
-                }
-                captureHotRecordPoly(e, solidHull, nSolidHull);
-                return;
-            }
-
-            if (kind == ObjKind::EditorTriggerBox) {
-                CCRect rect = obj->getObjectRect();
-                pushQuad(fillBuf, rect.getMinX(), rect.getMinY(), rect.getMaxX(), rect.getMaxY(), fillCol);
-                if (doOut) {
-                    pushQuad(outBuf,
-                        rect.getMinX() - ow, rect.getMinY() - ow,
-                        rect.getMaxX() + ow, rect.getMaxY() + ow, outCol);
-                }
-                return;
-            }
-
-            CCRect rect = obj->getObjectRect();
-            if (rect.size.width <= 0.f || rect.size.height <= 0.f) return;
-            float fillHW = std::max(0.f, exHW - ow);
-            float fillHH = std::max(0.f, exHH - ow);
-            CCPoint zoneQuad[4] = {
-                ccp(rect.getMinX() - exHW, rect.getMinY() - exHH),
-                ccp(rect.getMaxX() + exHW, rect.getMinY() - exHH),
-                ccp(rect.getMaxX() + exHW, rect.getMaxY() + exHH),
-                ccp(rect.getMinX() - exHW, rect.getMaxY() + exHH)
-            };
-            if (doOut) {
-                pushQuad(outBuf,
-                    rect.getMinX() - exHW, rect.getMinY() - exHH,
-                    rect.getMaxX() + exHW, rect.getMaxY() + exHH,
-                    outCol
-                );
-                pushQuad(fillBuf,
-                    rect.getMinX() - fillHW, rect.getMinY() - fillHH,
-                    rect.getMaxX() + fillHW, rect.getMaxY() + fillHH,
-                    fillCol
-                );
-            } else {
-                pushQuad(fillBuf,
-                    rect.getMinX() - exHW, rect.getMinY() - exHH,
-                    rect.getMaxX() + exHW, rect.getMaxY() + exHH,
-                    fillCol
-                );
-            }
-            captureHotRecordPoly(e, zoneQuad, 4);
-        }
-
-        void captureHotRecordPoly(ZoneCacheEntry& e, CCPoint const* poly, int n) {
-            if (n < 3) return;
-            int cnt = std::min(n, 16);
-            for (int i = 0; i < cnt; i++) e.poly[i] = poly[i];
-            e.nPoly = cnt;
-            e.shape = HotShape::Poly;
-        }
-
-        static inline uint64_t cacheKey(GameObject* obj, ZoneLayer layer) {
-            return (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(obj)) << 3) |
-                   static_cast<uint64_t>(layer);
-        }
-
-        static inline bool sameFp(float a, float b) {
-            return std::abs(a - b) < 0.0001f;
-        }
-
-        static void resetEntry(ZoneCacheEntry& e) {
-            e.fill.clear();
-            e.outline.clear();
-            e.shape = HotShape::None;
-            e.nPoly = 0;
-            e.center = ccp(0.f, 0.f);
-            e.radius = 0.f;
-            e.legHW = 0.f;
-            e.legHH = 0.f;
-        }
-
         void rebuildStackedSet() {
             int const k = static_cast<int>(m_waveSolids.size());
             if (k < 2) return;
             std::sort(m_waveSolids.begin(), m_waveSolids.end(),
                 [](WaveSolidItem const& a, WaveSolidItem const& b) {
-                    return a.x0 < b.x0;
+                    return a.minX < b.minX;
                 });
-            CCPoint pa[8];
-            CCPoint pb[8];
             for (int i = 0; i < k; i++) {
                 WaveSolidItem& A = m_waveSolids[static_cast<size_t>(i)];
-                float const limitX = A.x1 - 0.5f;
+                float const limitX = A.maxX - 0.5f;
                 for (int j = i + 1; j < k; j++) {
                     WaveSolidItem& B = m_waveSolids[static_cast<size_t>(j)];
-                    if (B.x0 >= limitX) break;
-                    float oy = std::min(A.y1, B.y1) - std::max(A.y0, B.y0);
+                    if (B.minX >= limitX) break;
+                    float oy = std::min(A.maxY, B.maxY) - std::max(A.minY, B.minY);
                     if (oy <= 0.5f) continue;
-                    int na = zoneShapePoly(A.obj, A.kind, pa);
-                    int nb = zoneShapePoly(B.obj, B.kind, pb);
-                    if (na >= 3 && nb >= 3 && convexPolysOverlap(pa, na, pb, nb)) {
+                    if (A.isAxisRect && B.isAxisRect) {
+                        A.stacked = true;
+                        B.stacked = true;
+                    } else if (A.nPoly >= 3 && B.nPoly >= 3 &&
+                               convexPolysOverlap(A.poly, A.nPoly, B.poly, B.nPoly)) {
                         A.stacked = true;
                         B.stacked = true;
                     }
@@ -1449,187 +1647,296 @@ namespace {
             }
         }
 
-        void emitCached(
+        // Единый высокоскоростной эмиттер геометрии (без хеш-таблиц и лишних аллокаций)
+        void emitZoneDirect(
             GameObject* obj,
             ObjKind kind,
+            ShapeType shape,
+            float minX, float minY, float maxX, float maxY,
+            float cx, float cy, float radius,
+            CCPoint const* basePoly, int nBase,
+            HullCacheSlot* hullSlot,
             ZoneLayer layer,
             PlayerMorphState const& st,
             bool fixRadius,
-            CCPoint dot,
+            CCPoint dot1,
             CCPoint const* dot2,
             ZonePalette const& pal,
             bool stackedWave = false
         ) {
-            float exHW = 0.f, exHH = 0.f;
-            computeZoneExpansion(kind, st, exHW, exHH);
-            bool wave = st.isWave;
-            bool spider = st.isSpider;
-            bool stacked = wave && stackedWave;
-            int slopeDir = (kind == ObjKind::SlopeHazard || kind == ObjKind::SlopeSolid)
-                ? getSlopeDirectionSafe(obj) : -1;
-
-            auto& e = m_zoneCache[cacheKey(obj, layer)];
-            bool hit =
-                e.objID == obj->m_objectID &&
-                e.objType == static_cast<int>(obj->m_objectType) &&
-                e.kind == static_cast<int>(kind) && e.layer == static_cast<int>(layer) &&
-                e.slopeDir == slopeDir &&
-                sameFp(e.x, obj->getPositionX()) && sameFp(e.y, obj->getPositionY()) &&
-                sameFp(e.rotX, obj->getRotationX()) && sameFp(e.rotY, obj->getRotationY()) &&
-                sameFp(e.sx, obj->getScaleX()) && sameFp(e.sy, obj->getScaleY()) &&
-                e.fx == obj->isFlipX() && e.fy == obj->isFlipY() &&
-                e.disabled == obj->m_isGroupDisabled && e.fixRadius == fixRadius &&
-                e.wave == wave && e.spider == spider && e.stacked == stacked &&
-                e.cfgVer == static_cast<uint32_t>(m_cfg.version) &&
-                std::abs(e.exHW - exHW) < 0.01f && std::abs(e.exHH - exHH) < 0.01f;
-
-            if (!hit) {
-                resetEntry(e);
-                e.objID = obj->m_objectID;
-                e.objType = static_cast<int>(obj->m_objectType);
-                e.slopeDir = slopeDir;
-                e.rotX = obj->getRotationX();
-                e.rotY = obj->getRotationY();
-                e.sx = obj->getScaleX();
-                e.sy = obj->getScaleY();
-                e.fx = obj->isFlipX();
-                e.fy = obj->isFlipY();
-                e.disabled = obj->m_isGroupDisabled;
-                e.fixRadius = fixRadius;
-                e.wave = wave;
-                e.spider = spider;
-                e.stacked = stacked;
-                e.exHW = exHW;
-                e.exHH = exHH;
-                e.kind = static_cast<int>(kind);
-                e.layer = static_cast<int>(layer);
-                e.cfgVer = static_cast<uint32_t>(m_cfg.version);
-                computeObjectZone(obj, kind, layer, st, fixRadius, pal, stacked, e);
-            }
-            e.lastFrame = m_frameNo;
-            copyCachedZone(e, obj, kind, layer, dot, dot2);
-        }
-
-        void copyCachedZone(
-            ZoneCacheEntry const& e,
-            GameObject* obj,
-            ObjKind kind,
-            ZoneLayer layer,
-            CCPoint dot,
-            CCPoint const* dot2
-        ) {
             auto& fillBuf = m_fillVerts[layer];
             auto& outBuf  = m_outlineVerts[layer];
-            float heat = 1.f;
-            if (m_cfg.proximityHeat) {
-                float d = ccpDistance(dot, ccp(e.x, e.y));
-                if (dot2) {
-                    d = std::min(d, ccpDistance(*dot2, ccp(e.x, e.y)));
-                }
-                heat = std::clamp(1.f - d / 900.f, 0.45f, 1.f);
+            size_t const startVerts = fillBuf.size() + outBuf.size() + m_hotVerts.size();
+
+            ccColor4B fillCol = pal.fill;
+            ccColor4B outCol  = pal.out;
+            if ((kind == ObjKind::Solid || kind == ObjKind::SlopeSolid) && st.isWave) {
+                ccColor3B base = stackedWave ? pal.walkRGB : pal.lethalRGB;
+                fillCol = { base.r, base.g, base.b, pal.fill.a };
+                outCol = {
+                    static_cast<GLubyte>(std::min(255, base.r + 55)),
+                    static_cast<GLubyte>(std::min(255, base.g + 55)),
+                    static_cast<GLubyte>(std::min(255, base.b + 55)),
+                    pal.out.a
+                };
             }
-            if (heat < 0.999f) {
-                for (auto const& v : e.fill) {
-                    fillBuf.push_back({ v.x, v.y, v.r, v.g, v.b,
-                        static_cast<GLubyte>(v.a * heat) });
+
+            if (m_cfg.proximityHeat && fillCol.a > 0) {
+                float dx = dot1.x - cx;
+                float dy = dot1.y - cy;
+                float d2 = dx * dx + dy * dy;
+                if (dot2) {
+                    float dx2 = dot2->x - cx;
+                    float dy2 = dot2->y - cy;
+                    d2 = std::min(d2, dx2 * dx2 + dy2 * dy2);
+                }
+                float heat = (d2 >= 810000.f)
+                    ? 0.45f
+                    : std::clamp(1.f - std::sqrt(d2) * (1.f / 900.f), 0.45f, 1.f);
+                fillCol.a = static_cast<GLubyte>(fillCol.a * heat);
+            }
+
+            float exHW = 0.f, exHH = 0.f;
+            computeZoneExpansion(kind, st, exHW, exHH);
+
+            bool const doOut = m_cfg.zoneOutline && outCol.a > 0 && m_cfg.outlineWidth > 0.01f;
+            bool const doFill = (fillCol.a > 0) || (m_useStencil && doOut);
+            bool const wantHotOrLog = m_cfg.hotZoneHighlight || m_deathLogArmed;
+            constexpr float kHotSlack = 1.5f;
+
+            float ow = 0.f;
+            if (doOut) {
+                if (kind == ObjKind::EditorTriggerBox) {
+                    ow = m_cfg.outlineWidth;
+                } else {
+                    float maxOw = std::min(exHW, exHH) * 0.85f;
+                    ow = (maxOw > 0.01f) ? std::min(m_cfg.outlineWidth, maxOw) : m_cfg.outlineWidth;
+                }
+            }
+
+            if (shape == ShapeType::Rect) {
+                if (kind == ObjKind::EditorTriggerBox) {
+                    if (doFill) {
+                        pushQuad(fillBuf, minX, minY, maxX, maxY, fillCol);
+                    }
+                    if (doOut) {
+                        if (m_useStencil) {
+                            pushQuad(outBuf, minX - ow, minY - ow, maxX + ow, maxY + ow, outCol);
+                        } else {
+                            pushHollowQuad(outBuf, minX - ow, minY - ow, maxX + ow, maxY + ow, minX, minY, maxX, maxY, outCol);
+                        }
+                    }
+                } else {
+                    float ox0 = minX - exHW;
+                    float oy0 = minY - exHH;
+                    float ox1 = maxX + exHW;
+                    float oy1 = maxY + exHH;
+                    if (doOut) {
+                        float fillHW = std::max(0.f, exHW - ow);
+                        float fillHH = std::max(0.f, exHH - ow);
+                        float ix0 = minX - fillHW;
+                        float iy0 = minY - fillHH;
+                        float ix1 = maxX + fillHW;
+                        float iy1 = maxY + fillHH;
+                        if (doFill) {
+                            pushQuad(fillBuf, ix0, iy0, ix1, iy1, fillCol);
+                        }
+                        if (m_useStencil) {
+                            pushQuad(outBuf, ox0, oy0, ox1, oy1, outCol);
+                        } else {
+                            pushHollowQuad(outBuf, ox0, oy0, ox1, oy1, ix0, iy0, ix1, iy1, outCol);
+                        }
+                    } else if (doFill) {
+                        pushQuad(fillBuf, ox0, oy0, ox1, oy1, fillCol);
+                    }
+
+                    if (wantHotOrLog) {
+                        auto inRectSlack = [&](CCPoint const& p) {
+                            return p.x >= ox0 - kHotSlack && p.x <= ox1 + kHotSlack &&
+                                   p.y >= oy0 - kHotSlack && p.y <= oy1 + kHotSlack;
+                        };
+                        bool n1 = inRectSlack(dot1);
+                        bool n2 = dot2 && inRectSlack(*dot2);
+                        if (n1 || n2) {
+                            auto checkExact = [&](CCPoint const& p) {
+                                if (p.x >= ox0 - 0.02f && p.x <= ox1 + 0.02f &&
+                                    p.y >= oy0 - 0.02f && p.y <= oy1 + 0.02f) {
+                                    float dist = std::max(0.f, std::min({ p.x - ox0, ox1 - p.x, p.y - oy0, oy1 - p.y }));
+                                    noteDeathLog(layer, kind, obj, dist);
+                                }
+                            };
+                            if (n1) checkExact(dot1);
+                            if (n2) checkExact(*dot2);
+                            if (m_cfg.hotZoneHighlight) {
+                                pushQuad(m_hotVerts, ox0, oy0, ox1, oy1, ccColor4B{ 255, 255, 255, 255 });
+                            }
+                        }
+                    }
+                }
+            } else if (shape == ShapeType::Circle) {
+                CCPoint center = ccp(cx, cy);
+                if (fixRadius) {
+                    float zoneR = radius + 0.5f * (exHW + exHH);
+                    float innerR = std::max(0.f, zoneR - ow);
+                    if (doOut) {
+                        if (doFill) emitFilledCircle(fillBuf, center, innerR, fillCol);
+                        if (m_useStencil) emitFilledCircle(outBuf, center, zoneR, outCol);
+                        else emitHollowCircle(outBuf, center, innerR, zoneR, outCol);
+                    } else if (doFill) {
+                        emitFilledCircle(fillBuf, center, zoneR, fillCol);
+                    }
+
+                    if (wantHotOrLog) {
+                        float rSlack = zoneR + kHotSlack;
+                        float rSlack2 = rSlack * rSlack;
+                        float d1_2 = ccpDistanceSQ(dot1, center);
+                        float d2_2 = dot2 ? ccpDistanceSQ(*dot2, center) : 1e18f;
+                        if (d1_2 <= rSlack2 || d2_2 <= rSlack2) {
+                            float r2 = zoneR * zoneR;
+                            if (d1_2 <= r2) noteDeathLog(layer, kind, obj, zoneR - std::sqrt(d1_2));
+                            if (dot2 && d2_2 <= r2) noteDeathLog(layer, kind, obj, zoneR - std::sqrt(d2_2));
+                            if (m_cfg.hotZoneHighlight) {
+                                emitFilledCircle(m_hotVerts, center, zoneR, ccColor4B{ 255, 255, 255, 255 });
+                            }
+                        }
+                    }
+                } else {
+                    float innerR = std::max(0.f, radius - ow);
+                    if (doOut) {
+                        if (doFill) emitFilledRoundedBox(fillBuf, center, exHW, exHH, innerR, fillCol);
+                        if (m_useStencil) emitFilledRoundedBox(outBuf, center, exHW, exHH, radius, outCol);
+                        else emitHollowRoundedBox(outBuf, center, exHW, exHH, innerR, radius, outCol);
+                    } else if (doFill) {
+                        emitFilledRoundedBox(fillBuf, center, exHW, exHH, radius, fillCol);
+                    }
+
+                    if (wantHotOrLog) {
+                        float padX = exHW + radius + kHotSlack;
+                        float padY = exHH + radius + kHotSlack;
+                        bool near1 = std::abs(dot1.x - cx) <= padX && std::abs(dot1.y - cy) <= padY;
+                        bool near2 = dot2 && std::abs(dot2->x - cx) <= padX && std::abs(dot2->y - cy) <= padY;
+                        if (near1 || near2) {
+                            auto testLegacy = [&](CCPoint const& p, bool& exactOut, float& distOut) -> bool {
+                                float dx = std::max(0.f, std::abs(p.x - cx) - exHW);
+                                float dy = std::max(0.f, std::abs(p.y - cy) - exHH);
+                                float d2 = dx * dx + dy * dy;
+                                exactOut = d2 <= radius * radius;
+                                if (exactOut) {
+                                    distOut = std::max(0.f, radius - std::sqrt(d2));
+                                    return true;
+                                }
+                                float maxR = radius + kHotSlack;
+                                return d2 <= maxR * maxR;
+                            };
+                            bool e1 = false, e2 = false;
+                            float b1 = 0.f, b2 = 0.f;
+                            bool in1 = near1 && testLegacy(dot1, e1, b1);
+                            bool in2 = near2 && testLegacy(*dot2, e2, b2);
+                            if (in1 || in2) {
+                                if (e1) noteDeathLog(layer, kind, obj, b1);
+                                if (e2) noteDeathLog(layer, kind, obj, b2);
+                                if (m_cfg.hotZoneHighlight) {
+                                    emitFilledRoundedBox(m_hotVerts, center, exHW, exHH, radius, ccColor4B{ 255, 255, 255, 255 });
+                                }
+                            }
+                        }
+                    }
                 }
             } else {
-                fillBuf.insert(fillBuf.end(), e.fill.begin(), e.fill.end());
-            }
-            outBuf.insert(outBuf.end(), e.outline.begin(), e.outline.end());
-            if (!m_cfg.hotZoneHighlight) return;
+                // OBB или Slope
+                CCPoint localOuter[16];
+                CCPoint localInner[16];
+                CCPoint const* outerHull = localOuter;
+                CCPoint const* innerHull = localInner;
+                int nOuter = 0;
+                int nInner = 0;
 
-            constexpr float kHotSlack = 1.5f;
-            switch (e.shape) {
-                case HotShape::None:
-                    break;
-                case HotShape::Poly: {
-                    if (e.nPoly < 3) break;
-                    bool exact1 = pointInConvexPolygon(dot, e.poly, e.nPoly);
-                    bool exact2 = dot2 && pointInConvexPolygon(*dot2, e.poly, e.nPoly);
-                    bool in = exact1 || exact2 ||
-                              pointInConvexPolygon(dot, e.poly, e.nPoly, kHotSlack) ||
-                              (dot2 && pointInConvexPolygon(*dot2, e.poly, e.nPoly, kHotSlack));
-                    if (!in) break;
-                    if (exact1) noteDeathLog(layer, kind, obj, minEdgeDistance(dot, e.poly, e.nPoly));
-                    if (exact2) noteDeathLog(layer, kind, obj, minEdgeDistance(*dot2, e.poly, e.nPoly));
-                    for (int i = 1; i + 1 < e.nPoly; i++) {
-                        pushTriangle(m_hotVerts, e.poly[0], e.poly[i], e.poly[i + 1],
-                                     ccColor4B{ 255, 255, 255, 255 });
+                if (hullSlot &&
+                    std::abs(hullSlot->exHW - exHW) < 0.01f &&
+                    std::abs(hullSlot->exHH - exHH) < 0.01f &&
+                    (!doOut || (hullSlot->hasInner && std::abs(hullSlot->ow - ow) < 0.005f))) {
+                    outerHull = hullSlot->outer;
+                    nOuter = hullSlot->nOuter;
+                    if (doOut) {
+                        innerHull = hullSlot->inner;
+                        nInner = hullSlot->nInner;
                     }
-                    break;
-                }
-                case HotShape::Disk: {
-                    float rSlack = e.radius + kHotSlack;
-                    float rSlack2 = rSlack * rSlack;
-                    float r2 = e.radius * e.radius;
-                    float d1_2 = ccpDistanceSQ(dot, e.center);
-                    float d2_2 = dot2 ? ccpDistanceSQ(*dot2, e.center) : 1e18f;
-                    bool exact1 = d1_2 <= r2;
-                    bool exact2 = dot2 && (d2_2 <= r2);
-                    if (d1_2 > rSlack2 && d2_2 > rSlack2) break;
-                    if (exact1) noteDeathLog(layer, kind, obj, e.radius - std::sqrt(d1_2));
-                    if (exact2) noteDeathLog(layer, kind, obj, e.radius - std::sqrt(d2_2));
-                    emitFilledCircle(m_hotVerts, e.center, e.radius,
-                                     ccColor4B{ 255, 255, 255, 255 });
-                    break;
-                }
-                case HotShape::Legacy: {
-                    auto testLegacy = [&](CCPoint const& p, bool& exactOut, float& distOut) -> bool {
-                        float dx = std::max(0.f, std::abs(p.x - e.center.x) - e.legHW);
-                        float dy = std::max(0.f, std::abs(p.y - e.center.y) - e.legHH);
-                        float d2 = dx * dx + dy * dy;
-                        exactOut = d2 <= e.radius * e.radius;
-                        if (exactOut) {
-                            distOut = std::max(0.f, e.radius - std::sqrt(d2));
-                            return true;
-                        }
-                        float maxR = e.radius + kHotSlack;
-                        return d2 <= maxR * maxR;
-                    };
-                    bool exact1 = false, exact2 = false;
-                    float best1 = 0.f, best2 = 0.f;
-                    bool in1 = testLegacy(dot, exact1, best1);
-                    bool in2 = dot2 ? testLegacy(*dot2, exact2, best2) : false;
-                    if (!in1 && !in2) break;
-                    if (exact1) noteDeathLog(layer, kind, obj, best1);
-                    if (exact2) noteDeathLog(layer, kind, obj, best2);
-                    for (int sx = -1; sx <= 1; sx += 2) {
-                        for (int sy = -1; sy <= 1; sy += 2) {
-                            emitFilledCircle(m_hotVerts,
-                                ccp(e.center.x + sx * e.legHW, e.center.y + sy * e.legHH),
-                                e.radius, ccColor4B{ 255, 255, 255, 255 });
-                        }
-                    }
-                    pushQuad(m_hotVerts,
-                        e.center.x - e.legHW - e.radius, e.center.y - e.legHH,
-                        e.center.x + e.legHW + e.radius, e.center.y + e.legHH,
-                        ccColor4B{ 255, 255, 255, 255 });
-                    pushQuad(m_hotVerts,
-                        e.center.x - e.legHW, e.center.y - e.legHH - e.radius,
-                        e.center.x + e.legHW, e.center.y + e.legHH + e.radius,
-                        ccColor4B{ 255, 255, 255, 255 });
-                    break;
-                }
-            }
-        }
-
-        void gcCache() {
-            uint32_t const now = m_frameNo;
-            for (auto it = m_zoneCache.begin(); it != m_zoneCache.end();) {
-                if (now - it->second.lastFrame > 1024) {
-                    it = m_zoneCache.erase(it);
                 } else {
-                    ++it;
+                    nOuter = computeBoxMinkowskiHull(basePoly, nBase, exHW, exHH, localOuter);
+                    if (doOut && nOuter >= 3) {
+                        if (m_useStencil) {
+                            nInner = computeBoxMinkowskiHull(
+                                basePoly, nBase,
+                                std::max(0.f, exHW - ow),
+                                std::max(0.f, exHH - ow),
+                                localInner
+                            );
+                        } else {
+                            computeInwardInsetPoly(localOuter, nOuter, ow, localInner);
+                            nInner = nOuter;
+                        }
+                    }
+                    if (hullSlot) {
+                        hullSlot->exHW = exHW;
+                        hullSlot->exHH = exHH;
+                        hullSlot->ow = ow;
+                        hullSlot->hasInner = doOut;
+                        hullSlot->nOuter = static_cast<uint8_t>(nOuter);
+                        hullSlot->nInner = static_cast<uint8_t>(nInner);
+                        for (int i = 0; i < nOuter; i++) hullSlot->outer[i] = localOuter[i];
+                        for (int i = 0; i < nInner; i++) hullSlot->inner[i] = localInner[i];
+                    }
+                }
+
+                if (nOuter >= 3) {
+                    if (doOut) {
+                        if (doFill && nInner >= 3) {
+                            pushConvexFan(fillBuf, innerHull, nInner, fillCol);
+                        }
+                        if (m_useStencil) {
+                            pushConvexFan(outBuf, outerHull, nOuter, outCol);
+                        } else if (nInner == nOuter) {
+                            pushHollowConvexRing(outBuf, outerHull, innerHull, nOuter, outCol);
+                        }
+                    } else if (doFill) {
+                        pushConvexFan(fillBuf, outerHull, nOuter, fillCol);
+                    }
+
+                    if (wantHotOrLog) {
+                        float ax0 = minX - exHW - kHotSlack;
+                        float ay0 = minY - exHH - kHotSlack;
+                        float ax1 = maxX + exHW + kHotSlack;
+                        float ay1 = maxY + exHH + kHotSlack;
+                        bool near1 = (dot1.x >= ax0 && dot1.x <= ax1 && dot1.y >= ay0 && dot1.y <= ay1);
+                        bool near2 = dot2 && (dot2->x >= ax0 && dot2->x <= ax1 && dot2->y >= ay0 && dot2->y <= ay1);
+                        if (near1 || near2) {
+                            bool exact1 = near1 && pointInConvexPolygon(dot1, outerHull, nOuter);
+                            bool exact2 = near2 && pointInConvexPolygon(*dot2, outerHull, nOuter);
+                            bool in = exact1 || exact2 ||
+                                      (near1 && pointInConvexPolygon(dot1, outerHull, nOuter, kHotSlack)) ||
+                                      (near2 && pointInConvexPolygon(*dot2, outerHull, nOuter, kHotSlack));
+                            if (in) {
+                                if (exact1) noteDeathLog(layer, kind, obj, minEdgeDistance(dot1, outerHull, nOuter));
+                                if (exact2) noteDeathLog(layer, kind, obj, minEdgeDistance(*dot2, outerHull, nOuter));
+                                if (m_cfg.hotZoneHighlight) {
+                                    pushConvexFan(m_hotVerts, outerHull, nOuter, ccColor4B{ 255, 255, 255, 255 });
+                                }
+                            }
+                        }
+                    }
                 }
             }
+
+            size_t const endVerts = fillBuf.size() + outBuf.size() + m_hotVerts.size();
+            m_curZoneVerts += (endVerts - startVerts);
         }
 
-        void rebuildSpatialIndexIfNeeded(bool isEditMode) {
+        void rebuildSpatialIndexIfNeeded(bool isEditor, bool isEditMode) {
             CCArray* objects = m_gameLayer ? m_gameLayer->m_objects : nullptr;
             if (!objects) {
                 m_spatialBuilt = false;
                 m_staticItems.clear();
+                m_staticPolys.clear();
                 m_dynamicItems.clear();
                 m_bucketOffsets.clear();
                 return;
@@ -1638,7 +1945,8 @@ namespace {
             if (m_spatialBuilt &&
                 m_spatialObjectsPtr == objects &&
                 m_spatialObjCount == count &&
-                m_spatialWasEditMode == isEditMode) {
+                m_spatialWasEditMode == isEditMode &&
+                m_spatialWasEditor == isEditor) {
                 return;
             }
 
@@ -1646,7 +1954,9 @@ namespace {
             m_spatialObjectsPtr = objects;
             m_spatialObjCount = count;
             m_spatialWasEditMode = isEditMode;
+            m_spatialWasEditor = isEditor;
             m_staticItems.clear();
+            m_staticPolys.clear();
             m_dynamicItems.clear();
             m_bucketOffsets.clear();
             m_minBucket = 0;
@@ -1658,18 +1968,15 @@ namespace {
                 m_dynamicItems.reserve(count / 4 + 64);
                 for (auto* obj : CCArrayExt<GameObject*>(objects)) {
                     if (!obj) continue;
-                    int type = static_cast<int>(obj->m_objectType);
-                    if (isAlwaysNonHitboxType(type) && !isSpeedPortalID(obj->m_objectID)) continue;
                     if (obj == m_gameLayer->m_player1 || obj == m_gameLayer->m_player2) continue;
+                    if (classifyObjectBase(obj, isEditor) == ObjKind::None) continue;
                     m_dynamicItems.push_back(obj);
                 }
                 return;
             }
 
             struct TempStatic {
-                GameObject* obj;
-                float x;
-                float y;
+                StaticSpatialItem item;
                 int bucket;
             };
             std::vector<TempStatic> temp;
@@ -1681,27 +1988,97 @@ namespace {
 
             for (auto* obj : CCArrayExt<GameObject*>(objects)) {
                 if (!obj) continue;
-                int type = static_cast<int>(obj->m_objectType);
-                if (isAlwaysNonHitboxType(type) && !isSpeedPortalID(obj->m_objectID)) continue;
                 if (obj == m_gameLayer->m_player1 || obj == m_gameLayer->m_player2) continue;
+                ObjKind kind = classifyObjectBase(obj, isEditor);
+                if (kind == ObjKind::None) continue;
+
                 if (getGroupCountSafe(obj) > 0) {
                     m_dynamicItems.push_back(obj);
                     continue;
                 }
-                float px = obj->getPositionX();
-                float py = obj->getPositionY();
-                if (!std::isfinite(px) || !std::isfinite(py)) continue;
-                int b = static_cast<int>(std::floor(px / kBucketSize));
+
+                CCRect r = obj->getObjectRect();
+                if (!std::isfinite(r.origin.x) || !std::isfinite(r.origin.y) ||
+                    !std::isfinite(r.size.width) || !std::isfinite(r.size.height)) {
+                    continue;
+                }
+
+                StaticSpatialItem item{};
+                item.obj = obj;
+                item.kind = kind;
+                item.minX = r.getMinX();
+                item.minY = r.getMinY();
+                item.maxX = r.getMaxX();
+                item.maxY = r.getMaxY();
+                item.cx = r.getMidX();
+                item.cy = r.getMidY();
+
+                bool isSlope = (kind == ObjKind::SlopeHazard || kind == ObjKind::SlopeSolid);
+                float rad = isSlope ? 0.f : obj->getObjectRadius();
+
+                if (isSlope) {
+                    StaticPolyEntry pe{};
+                    getSlopeTriangle(obj, r, pe.base);
+                    pe.nBase = 3;
+                    item.shape = ShapeType::Slope;
+                    item.minX = std::min({ pe.base[0].x, pe.base[1].x, pe.base[2].x });
+                    item.maxX = std::max({ pe.base[0].x, pe.base[1].x, pe.base[2].x });
+                    item.minY = std::min({ pe.base[0].y, pe.base[1].y, pe.base[2].y });
+                    item.maxY = std::max({ pe.base[0].y, pe.base[1].y, pe.base[2].y });
+                    item.cx = (item.minX + item.maxX) * 0.5f;
+                    item.cy = (item.minY + item.maxY) * 0.5f;
+                    item.polyIdx = static_cast<uint32_t>(m_staticPolys.size());
+                    m_staticPolys.push_back(pe);
+                } else if (rad > 0.f && std::isfinite(rad)) {
+                    CCPoint center = obj->getRealPosition();
+                    if (!isFinitePoint(center)) continue;
+                    item.shape = ShapeType::Circle;
+                    item.cx = center.x;
+                    item.cy = center.y;
+                    item.radius = rad;
+                    item.minX = center.x - rad;
+                    item.maxX = center.x + rad;
+                    item.minY = center.y - rad;
+                    item.maxY = center.y + rad;
+                } else if (checkShouldUseOuterOb(obj)) {
+                    StaticPolyEntry pe{};
+                    if (!tryGetObjectOBBCorners(obj, pe.base) || !isValidQuad(pe.base)) {
+                        pe.base[0] = ccp(r.getMinX(), r.getMinY());
+                        pe.base[1] = ccp(r.getMaxX(), r.getMinY());
+                        pe.base[2] = ccp(r.getMaxX(), r.getMaxY());
+                        pe.base[3] = ccp(r.getMinX(), r.getMaxY());
+                    }
+                    pe.nBase = 4;
+                    item.shape = ShapeType::OBB;
+                    item.minX = std::min({ pe.base[0].x, pe.base[1].x, pe.base[2].x, pe.base[3].x });
+                    item.maxX = std::max({ pe.base[0].x, pe.base[1].x, pe.base[2].x, pe.base[3].x });
+                    item.minY = std::min({ pe.base[0].y, pe.base[1].y, pe.base[2].y, pe.base[3].y });
+                    item.maxY = std::max({ pe.base[0].y, pe.base[1].y, pe.base[2].y, pe.base[3].y });
+                    item.cx = (item.minX + item.maxX) * 0.5f;
+                    item.cy = (item.minY + item.maxY) * 0.5f;
+                    item.polyIdx = static_cast<uint32_t>(m_staticPolys.size());
+                    m_staticPolys.push_back(pe);
+                } else {
+                    if (r.size.width <= 0.f || r.size.height <= 0.f) {
+                        // Объект мог ещё не инициализировать rect — оставим в динамических
+                        m_dynamicItems.push_back(obj);
+                        continue;
+                    }
+                    item.shape = ShapeType::Rect;
+                }
+
+                int b = static_cast<int>(std::floor(item.cx / kBucketSize));
                 minB = std::min(minB, b);
                 maxB = std::max(maxB, b);
-                temp.push_back({ obj, px, py, b });
+                temp.push_back({ item, b });
             }
 
             if (temp.empty() || minB > maxB) return;
             int span = maxB - minB + 1;
             if (span > 2000000) {
                 m_dynamicItems.reserve(m_dynamicItems.size() + temp.size());
-                for (auto const& it : temp) m_dynamicItems.push_back(it.obj);
+                for (auto const& it : temp) m_dynamicItems.push_back(it.item.obj);
+                m_staticPolys.clear();
                 return;
             }
 
@@ -1718,11 +2095,11 @@ namespace {
             std::vector<uint32_t> writePos = m_bucketOffsets;
             for (auto const& it : temp) {
                 uint32_t idx = writePos[static_cast<size_t>(it.bucket - minB)]++;
-                m_staticItems[idx] = { it.obj, it.x, it.y };
+                m_staticItems[idx] = it.item;
             }
         }
 
-        ccColor3B innerContrastColor(ccColor3B c) const {
+        static inline ccColor3B innerContrastColor(ccColor3B c) {
             int luma = (c.r * 299 + c.g * 587 + c.b * 114) / 1000;
             return (luma > 110) ? ccColor3B{ 15, 15, 20 } : ccColor3B{ 255, 255, 255 };
         }
@@ -1744,6 +2121,7 @@ namespace {
             float const vMaxY = view.getMaxY();
             size_t const first = st.trailHead;
             size_t const count = st.trail.size() - first;
+            float const invTrailLen = (!unlimited && m_cfg.trailLength > 0.01f) ? (1.f / m_cfg.trailLength) : 0.f;
 
             auto computeSegNormal = [&](size_t j) -> CCPoint {
                 if (j + 1 >= count) return ccp(0.f, 0.f);
@@ -1760,7 +2138,7 @@ namespace {
                 return ccp(-dy * invLen, dx * invLen);
             };
 
-            auto computeOffset = [&](size_t k, CCPoint const& segPrev, CCPoint const& segCur, float t) -> CCPoint {
+            auto computeOffset = [&](CCPoint const& segPrev, CCPoint const& segCur, float t) -> CCPoint {
                 float w = (t <= 0.f) ? 0.f : (unlimited ? thickness : (thickness * (0.35f + 0.65f * t)));
                 bool hasA = (std::abs(segCur.x) + std::abs(segCur.y) > 0.001f);
                 bool hasB = (std::abs(segPrev.x) + std::abs(segPrev.y) > 0.001f);
@@ -1773,8 +2151,7 @@ namespace {
                     float invMLen = 1.f / std::sqrt(mlen2);
                     m.x *= invMLen;
                     m.y *= invMLen;
-                    float d = m.x * segCur.x + m.y * segCur.y;
-                    if (d < 0.35f) d = 0.35f;
+                    float d = std::max(0.35f, m.x * segCur.x + m.y * segCur.y);
                     float scale = w / d;
                     return ccp(m.x * scale, m.y * scale);
                 }
@@ -1802,8 +2179,8 @@ namespace {
                 float t1 = 1.f;
                 float t2 = 1.f;
                 if (!unlimited) {
-                    t1 = std::clamp(1.f - (st.trailClock - s1.time) / m_cfg.trailLength, 0.f, 1.f);
-                    t2 = std::clamp(1.f - (st.trailClock - s2.time) / m_cfg.trailLength, 0.f, 1.f);
+                    t1 = std::clamp(1.f - (st.trailClock - s1.time) * invTrailLen, 0.f, 1.f);
+                    t2 = std::clamp(1.f - (st.trailClock - s2.time) * invTrailLen, 0.f, 1.f);
                     if (t1 <= 0.f && t2 <= 0.f) continue;
                 }
 
@@ -1815,28 +2192,34 @@ namespace {
                 } else {
                     segPrev = (k > 0) ? computeSegNormal(k - 1) : ccp(0.f, 0.f);
                     segCur  = computeSegNormal(k);
-                    o1      = computeOffset(k, segPrev, segCur, t1);
+                    o1      = computeOffset(segPrev, segCur, t1);
                 }
                 segNext = (k + 2 < count) ? computeSegNormal(k + 1) : ccp(0.f, 0.f);
-                o2      = computeOffset(k + 1, segCur, segNext, t2);
+                o2      = computeOffset(segCur, segNext, t2);
 
                 prevK = k;
                 prevSegCur = segCur;
                 prevSegNext = segNext;
                 prevO2 = o2;
 
-                ccColor4B c1 = { color.r, color.g, color.b, static_cast<GLubyte>(baseAlpha * t1) };
-                ccColor4B c2 = { color.r, color.g, color.b, static_cast<GLubyte>(baseAlpha * t2) };
-                m_fgVerts.push_back({ p1.x + o1.x, p1.y + o1.y, c1.r, c1.g, c1.b, c1.a });
-                m_fgVerts.push_back({ p1.x - o1.x, p1.y - o1.y, c1.r, c1.g, c1.b, c1.a });
-                m_fgVerts.push_back({ p2.x + o2.x, p2.y + o2.y, c2.r, c2.g, c2.b, c2.a });
-                m_fgVerts.push_back({ p1.x - o1.x, p1.y - o1.y, c1.r, c1.g, c1.b, c1.a });
-                m_fgVerts.push_back({ p2.x - o2.x, p2.y - o2.y, c2.r, c2.g, c2.b, c2.a });
-                m_fgVerts.push_back({ p2.x + o2.x, p2.y + o2.y, c2.r, c2.g, c2.b, c2.a });
+                GLubyte a1 = static_cast<GLubyte>(baseAlpha * t1);
+                GLubyte a2 = static_cast<GLubyte>(baseAlpha * t2);
+                size_t const oldSize = m_fgVerts.size();
+                m_fgVerts.resize(oldSize + 6);
+                ColorVert* v = m_fgVerts.data() + oldSize;
+                v[0] = { p1.x + o1.x, p1.y + o1.y, color.r, color.g, color.b, a1 };
+                v[1] = { p1.x - o1.x, p1.y - o1.y, color.r, color.g, color.b, a1 };
+                v[2] = { p2.x + o2.x, p2.y + o2.y, color.r, color.g, color.b, a2 };
+                v[3] = { p1.x - o1.x, p1.y - o1.y, color.r, color.g, color.b, a1 };
+                v[4] = { p2.x - o2.x, p2.y - o2.y, color.r, color.g, color.b, a2 };
+                v[5] = { p2.x + o2.x, p2.y + o2.y, color.r, color.g, color.b, a2 };
             }
         }
 
-        void emitPlayerPinpointDot(PlayerObject* p, ccColor3B outerColor, float cameraScale, float innerHW) {
+        void emitPlayerPinpointDot(
+            PlayerObject* p, ccColor3B outerColor, float cameraScale,
+            float innerHW, float innerHH
+        ) {
             if (!p) return;
             auto pr = p->getObjectRect();
             if (pr.size.width <= 0.f || pr.size.height <= 0.f) return;
@@ -1848,21 +2231,17 @@ namespace {
             float haloR  = outerR + (0.35f * boost);
             float innerR = std::max(0.25f * boost, outerR * m_cfg.pinpointRatio);
             ccColor3B ic = innerContrastColor(outerColor);
-            ccColor4B innerCol = { ic.r, ic.g, ic.b, 255 };
             emitFilledCircle(m_fgVerts, center, haloR, ccColor4B{ 0, 0, 0, 175 });
             emitFilledCircle(m_fgVerts, center, outerR, ccColor4B{ outerColor.r, outerColor.g, outerColor.b, 255 });
-            emitFilledCircle(m_fgVerts, center, innerR, innerCol);
-            if (m_cfg.showInnerBox && innerHW > 0.3f) {
+            emitFilledCircle(m_fgVerts, center, innerR, ccColor4B{ ic.r, ic.g, ic.b, 255 });
+            if (m_cfg.showInnerBox && innerHW > 0.3f && innerHH > 0.3f) {
                 float t = std::max(0.35f, 0.18f * boost);
                 float x0 = center.x - innerHW;
                 float x1 = center.x + innerHW;
-                float y0 = center.y - innerHW;
-                float y1 = center.y + innerHW;
+                float y0 = center.y - innerHH;
+                float y1 = center.y + innerHH;
                 ccColor4B boxCol{ outerColor.r, outerColor.g, outerColor.b, 170 };
-                pushQuad(m_fgVerts, x0, y0 - t, x1, y0, boxCol);
-                pushQuad(m_fgVerts, x0, y1, x1, y1 + t, boxCol);
-                pushQuad(m_fgVerts, x0 - t, y0, x0, y1, boxCol);
-                pushQuad(m_fgVerts, x1, y0, x1 + t, y1, boxCol);
+                pushHollowQuad(m_fgVerts, x0 - t, y0 - t, x1 + t, y1 + t, x0, y0, x1, y1, boxCol);
             }
         }
 
@@ -1873,16 +2252,27 @@ namespace {
             }
             m_fgVerts.clear();
             m_hotVerts.clear();
+            m_curZoneVerts = 0;
+
             if (!m_gameLayer || !m_gameLayer->m_objectLayer) return;
-            if (CCDirector::sharedDirector()->getTotalFrames() % 30 == 0) {
-                m_cfg.reload();
-            }
+            syncConfigIfNeeded();
+
             auto* editor = typeinfo_cast<LevelEditorLayer*>(m_gameLayer);
             bool isEditor = (editor != nullptr);
             bool isEditMode = isEditor && !checkEditorPlaying(editor);
             bool drawZones = shouldRenderZones(isEditor, isEditMode);
             syncPlayerOpacity(drawZones && m_cfg.hidePlayer && !isEditMode);
             if (!drawZones) return;
+
+            // Проверяем stencil для текущего FBO ДО генерации вершин (чтобы при отсутствии stencil строить полые обводки)
+            bool prevStencil = m_useStencil;
+            m_useStencil = queryCurrentFramebufferStencil(m_stencilBits);
+            if (prevStencil != m_useStencil) {
+                for (auto& pe : m_staticPolys) {
+                    pe.slots[0].hasInner = false;
+                    pe.slots[1].hasInner = false;
+                }
+            }
 
             auto* objLayer = m_gameLayer->m_objectLayer;
             auto winSize = CCDirector::sharedDirector()->getWinSize();
@@ -1907,6 +2297,7 @@ namespace {
                 m_p1State.interHW  = 15.f; m_p1State.interHH  = 15.f;
                 m_p1State.initialized = true;
             }
+
             bool hasDual = m_gameLayer->m_gameState.m_isDualMode && m_gameLayer->m_player2 && !isEditMode;
             bool asymHazard = hasDual && (
                 std::abs(m_p1State.hazardHW - m_p2State.hazardHW) > 0.25f ||
@@ -1919,7 +2310,6 @@ namespace {
 
             GLubyte fillA = static_cast<GLubyte>(m_cfg.zoneOpacity);
             GLubyte outA  = static_cast<GLubyte>(m_cfg.outlineOpacity);
-            GLubyte bandA = std::max(fillA, outA);
             auto makeCol = [](ccColor3B c, GLubyte a) -> ccColor4B {
                 return { c.r, c.g, c.b, a };
             };
@@ -1931,33 +2321,13 @@ namespace {
                     a
                 };
             };
-            ccColor4B hazFill1 = makeCol(m_cfg.hazardColor, fillA);
-            ccColor4B hazOut1  = brighten(m_cfg.hazardColor, outA);
-            ccColor4B solFill1 = makeCol(m_cfg.solidColor, fillA);
-            ccColor4B solOut1  = brighten(m_cfg.solidColor, outA);
-            ccColor4B intFill  = makeCol(m_cfg.interactiveColor, fillA);
-            ccColor4B intOut   = brighten(m_cfg.interactiveColor, outA);
-            ccColor4B orbFill  = makeCol(m_cfg.orbColor, fillA);
-            ccColor4B orbOut   = brighten(m_cfg.orbColor, outA);
-            ccColor4B hazFill2 = makeCol(m_cfg.p2HazardColor, fillA);
-            ccColor4B hazOut2  = brighten(m_cfg.p2HazardColor, outA);
-            ccColor4B solFill2 = makeCol(m_cfg.p2SolidColor, fillA);
-            ccColor4B solOut2  = brighten(m_cfg.p2SolidColor, outA);
 
-            ZonePalette hazPal1 { hazFill1, hazOut1, hazFill1, hazOut1 };
-            ZonePalette solPal1 {
-                solFill1, solOut1,
-                makeCol(m_cfg.hazardColor, bandA),
-                brighten(m_cfg.solidColor, bandA)
-            };
-            ZonePalette orbPal { orbFill, orbOut, orbFill, orbOut };
-            ZonePalette intPal { intFill, intOut, intFill, intOut };
-            ZonePalette hazPal2 { hazFill2, hazOut2, hazFill2, hazOut2 };
-            ZonePalette solPal2 {
-                solFill2, solOut2,
-                makeCol(m_cfg.p2HazardColor, bandA),
-                brighten(m_cfg.p2SolidColor, bandA)
-            };
+            ZonePalette hazPal1 { makeCol(m_cfg.hazardColor, fillA),      brighten(m_cfg.hazardColor, outA),      m_cfg.hazardColor, m_cfg.hazardColor };
+            ZonePalette solPal1 { makeCol(m_cfg.solidColor, fillA),       brighten(m_cfg.solidColor, outA),       m_cfg.hazardColor, m_cfg.solidColor };
+            ZonePalette orbPal  { makeCol(m_cfg.orbColor, fillA),         brighten(m_cfg.orbColor, outA),         m_cfg.orbColor,    m_cfg.orbColor };
+            ZonePalette intPal  { makeCol(m_cfg.interactiveColor, fillA), brighten(m_cfg.interactiveColor, outA), m_cfg.interactiveColor, m_cfg.interactiveColor };
+            ZonePalette hazPal2 { makeCol(m_cfg.p2HazardColor, fillA),    brighten(m_cfg.p2HazardColor, outA),    m_cfg.p2HazardColor, m_cfg.p2HazardColor };
+            ZonePalette solPal2 { makeCol(m_cfg.p2SolidColor, fillA),     brighten(m_cfg.p2SolidColor, outA),     m_cfg.p2HazardColor, m_cfg.p2SolidColor };
 
             constexpr float kBroadPad = 260.f;
             float broadMinX = minX - kBroadPad;
@@ -1965,15 +2335,15 @@ namespace {
             float broadMinY = minY - kBroadPad;
             float broadMaxY = maxY + kBroadPad;
             constexpr size_t kMaxZoneVerts = 240000;
+
             float maxInflate = std::max({
                 m_p1State.hazardHW, m_p1State.solidHW, m_p1State.interHW,
                 m_p2State.hazardHW, m_p2State.solidHW, 20.f
             });
             bool fixRadius = checkFixRadiusCollision(m_gameLayer);
             bool waveActive = m_p1State.isWave || (hasDual && m_p2State.isWave);
+            uint32_t const kindMask = buildKindMask(m_cfg);
             m_waveSolids.clear();
-            m_frameNo++;
-            if ((m_frameNo & 511) == 0) gcCache();
 
             CCPoint dot1 = getPlayerDot(m_gameLayer->m_player1);
             CCPoint dot2 = hasDual ? getPlayerDot(m_gameLayer->m_player2) : dot1;
@@ -1987,33 +2357,34 @@ namespace {
                 mergedInter.interHH = std::max(m_p1State.interHH, m_p2State.interHH);
             }
 
-            if (m_gameLayer->m_objects && (fillA > 0 || (m_cfg.zoneOutline && outA > 0))) {
-                rebuildSpatialIndexIfNeeded(isEditMode);
+            bool const needZones = (fillA > 0 || (m_cfg.zoneOutline && outA > 0) || m_deathLogArmed);
+            if (m_gameLayer->m_objects && needZones) {
+                rebuildSpatialIndexIfNeeded(isEditor, isEditMode);
 
-                auto processObject = [&](GameObject* obj) {
-                    if (!isEditMode && obj->m_isGroupDisabled) return;
-                    if (totalZoneVerts() > kMaxZoneVerts) return;
-                    ObjKind kind = classifyObject(obj, isEditor, m_cfg);
-                    if (kind == ObjKind::None) return;
-                    auto r = obj->getObjectRect();
-                    CCRect expanded(
-                        r.origin.x - maxInflate, r.origin.y - maxInflate,
-                        r.size.width + maxInflate * 2.f, r.size.height + maxInflate * 2.f
-                    );
-                    if (!view.intersectsRect(expanded)) return;
-
+                auto dispatchItem = [&](
+                    GameObject* obj,
+                    ObjKind kind,
+                    ShapeType shape,
+                    float ix0, float iy0, float ix1, float iy1,
+                    float cx, float cy, float rad,
+                    CCPoint const* poly, int nPoly,
+                    StaticPolyEntry* staticPE,
+                    int32_t staticPolyIdx
+                ) {
                     switch (kind) {
                         case ObjKind::Hazard:
                         case ObjKind::SlopeHazard:
-                            emitCached(
-                                obj, kind, LayerHazardP1,
-                                m_p1State, fixRadius,
+                            emitZoneDirect(
+                                obj, kind, shape, ix0, iy0, ix1, iy1, cx, cy, rad,
+                                poly, nPoly, staticPE ? &staticPE->slots[0] : nullptr,
+                                LayerHazardP1, m_p1State, fixRadius,
                                 dot1, asymHazard ? nullptr : pDot2, hazPal1
                             );
                             if (asymHazard) {
-                                emitCached(
-                                    obj, kind, LayerHazardP2,
-                                    m_p2State, fixRadius,
+                                emitZoneDirect(
+                                    obj, kind, shape, ix0, iy0, ix1, iy1, cx, cy, rad,
+                                    poly, nPoly, staticPE ? &staticPE->slots[1] : nullptr,
+                                    LayerHazardP2, m_p2State, fixRadius,
                                     dot2, nullptr, hazPal2
                                 );
                             }
@@ -2021,39 +2392,57 @@ namespace {
                         case ObjKind::Solid:
                         case ObjKind::SlopeSolid:
                             if (waveActive) {
-                                m_waveSolids.push_back(WaveSolidItem{
-                                    obj, kind,
-                                    r.getMinX(), r.getMinY(),
-                                    r.getMaxX(), r.getMaxY(),
-                                    false
-                                });
+                                WaveSolidItem ws{};
+                                ws.obj = obj;
+                                ws.kind = kind;
+                                ws.shape = shape;
+                                ws.minX = ix0; ws.minY = iy0; ws.maxX = ix1; ws.maxY = iy1;
+                                ws.cx = cx; ws.cy = cy; ws.radius = rad;
+                                ws.staticPolyIdx = staticPolyIdx;
+                                if (shape == ShapeType::Slope || shape == ShapeType::OBB) {
+                                    ws.nPoly = static_cast<uint8_t>(std::min(nPoly, 4));
+                                    for (int p = 0; p < ws.nPoly; p++) ws.poly[p] = poly[p];
+                                    ws.isAxisRect = false;
+                                } else {
+                                    ws.poly[0] = ccp(ix0, iy0);
+                                    ws.poly[1] = ccp(ix1, iy0);
+                                    ws.poly[2] = ccp(ix1, iy1);
+                                    ws.poly[3] = ccp(ix0, iy1);
+                                    ws.nPoly = 4;
+                                    ws.isAxisRect = true;
+                                }
+                                m_waveSolids.push_back(ws);
                                 break;
                             }
-                            emitCached(
-                                obj, kind, LayerSolidP1,
-                                m_p1State, fixRadius,
+                            emitZoneDirect(
+                                obj, kind, shape, ix0, iy0, ix1, iy1, cx, cy, rad,
+                                poly, nPoly, staticPE ? &staticPE->slots[0] : nullptr,
+                                LayerSolidP1, m_p1State, fixRadius,
                                 dot1, asymSolid ? nullptr : pDot2, solPal1
                             );
                             if (asymSolid) {
-                                emitCached(
-                                    obj, kind, LayerSolidP2,
-                                    m_p2State, fixRadius,
+                                emitZoneDirect(
+                                    obj, kind, shape, ix0, iy0, ix1, iy1, cx, cy, rad,
+                                    poly, nPoly, staticPE ? &staticPE->slots[1] : nullptr,
+                                    LayerSolidP2, m_p2State, fixRadius,
                                     dot2, nullptr, solPal2
                                 );
                             }
                             break;
                         case ObjKind::Orb:
-                            emitCached(
-                                obj, kind, LayerOrb,
-                                mergedInter, fixRadius,
+                            emitZoneDirect(
+                                obj, kind, shape, ix0, iy0, ix1, iy1, cx, cy, rad,
+                                poly, nPoly, staticPE ? &staticPE->slots[0] : nullptr,
+                                LayerOrb, mergedInter, fixRadius,
                                 dot1, pDot2, orbPal
                             );
                             break;
                         case ObjKind::Interactive:
                         case ObjKind::EditorTriggerBox:
-                            emitCached(
-                                obj, kind, LayerInteractive,
-                                mergedInter, fixRadius,
+                            emitZoneDirect(
+                                obj, kind, shape, ix0, iy0, ix1, iy1, cx, cy, rad,
+                                poly, nPoly, staticPE ? &staticPE->slots[0] : nullptr,
+                                LayerInteractive, mergedInter, fixRadius,
                                 dot1, pDot2, intPal
                             );
                             break;
@@ -2062,6 +2451,7 @@ namespace {
                     }
                 };
 
+                // 1. Быстрый проход по статическим объектам (без getObjectRect / getPosition / unordered_map)
                 if (m_numBuckets > 0) {
                     int b0 = std::max(0, static_cast<int>(std::floor(broadMinX / kBucketSize)) - m_minBucket);
                     int b1 = std::min(m_numBuckets - 1, static_cast<int>(std::floor(broadMaxX / kBucketSize)) - m_minBucket);
@@ -2069,47 +2459,134 @@ namespace {
                         uint32_t iStart = m_bucketOffsets[static_cast<size_t>(b0)];
                         uint32_t iEnd   = m_bucketOffsets[static_cast<size_t>(b1 + 1)];
                         for (uint32_t i = iStart; i < iEnd; ++i) {
-                            auto const& it = m_staticItems[i];
-                            if (it.x < broadMinX || it.x > broadMaxX ||
-                                it.y < broadMinY || it.y > broadMaxY) {
+                            if (m_curZoneVerts > kMaxZoneVerts) break;
+                            StaticSpatialItem const& it = m_staticItems[i];
+                            if ((kindMask & (1u << static_cast<uint8_t>(it.kind))) == 0) continue;
+                            if (it.maxX + maxInflate < minX || it.minX - maxInflate > maxX ||
+                                it.maxY + maxInflate < minY || it.minY - maxInflate > maxY) {
                                 continue;
                             }
-                            if (totalZoneVerts() > kMaxZoneVerts) break;
-                            processObject(it.obj);
+                            if (!isEditMode && it.obj->m_isGroupDisabled) continue;
+
+                            StaticPolyEntry* pe = nullptr;
+                            CCPoint const* poly = nullptr;
+                            int nPoly = 0;
+                            int32_t polyIdx = -1;
+                            if (it.shape == ShapeType::OBB || it.shape == ShapeType::Slope) {
+                                pe = &m_staticPolys[it.polyIdx];
+                                poly = pe->base;
+                                nPoly = pe->nBase;
+                                polyIdx = static_cast<int32_t>(it.polyIdx);
+                            }
+
+                            dispatchItem(
+                                it.obj, it.kind, it.shape,
+                                it.minX, it.minY, it.maxX, it.maxY,
+                                it.cx, it.cy, it.radius,
+                                poly, nPoly, pe, polyIdx
+                            );
                         }
                     }
                 }
 
+                // 2. Проход по динамическим объектам (только объекты с группами или режим редактирования)
                 for (GameObject* obj : m_dynamicItems) {
-                    if (totalZoneVerts() > kMaxZoneVerts) break;
+                    if (m_curZoneVerts > kMaxZoneVerts) break;
+                    if (!isEditMode && obj->m_isGroupDisabled) continue;
+
                     float px = obj->getPositionX();
                     float py = obj->getPositionY();
                     if (!std::isfinite(px) || !std::isfinite(py)) continue;
-                    if (px < broadMinX || px > broadMaxX || py < broadMinY || py > broadMaxY) {
+                    if (px < broadMinX || px > broadMaxX || py < broadMinY || py > broadMaxY) continue;
+
+                    ObjKind kind = classifyObjectBase(obj, isEditor);
+                    if (kind == ObjKind::None || (kindMask & (1u << static_cast<uint8_t>(kind))) == 0) continue;
+
+                    CCRect r = obj->getObjectRect();
+                    if (!std::isfinite(r.origin.x) || !std::isfinite(r.origin.y)) continue;
+                    if (r.getMaxX() + maxInflate < minX || r.getMinX() - maxInflate > maxX ||
+                        r.getMaxY() + maxInflate < minY || r.getMinY() - maxInflate > maxY) {
                         continue;
                     }
-                    processObject(obj);
+
+                    bool isSlope = (kind == ObjKind::SlopeHazard || kind == ObjKind::SlopeSolid);
+                    float rad = isSlope ? 0.f : obj->getObjectRadius();
+                    CCPoint dynPoly[4]{};
+
+                    if (isSlope) {
+                        getSlopeTriangle(obj, r, dynPoly);
+                        float sx0 = std::min({ dynPoly[0].x, dynPoly[1].x, dynPoly[2].x });
+                        float sx1 = std::max({ dynPoly[0].x, dynPoly[1].x, dynPoly[2].x });
+                        float sy0 = std::min({ dynPoly[0].y, dynPoly[1].y, dynPoly[2].y });
+                        float sy1 = std::max({ dynPoly[0].y, dynPoly[1].y, dynPoly[2].y });
+                        dispatchItem(
+                            obj, kind, ShapeType::Slope,
+                            sx0, sy0, sx1, sy1, (sx0 + sx1) * 0.5f, (sy0 + sy1) * 0.5f, 0.f,
+                            dynPoly, 3, nullptr, -1
+                        );
+                    } else if (rad > 0.f && std::isfinite(rad)) {
+                        CCPoint center = obj->getRealPosition();
+                        if (!isFinitePoint(center)) continue;
+                        dispatchItem(
+                            obj, kind, ShapeType::Circle,
+                            center.x - rad, center.y - rad, center.x + rad, center.y + rad,
+                            center.x, center.y, rad,
+                            nullptr, 0, nullptr, -1
+                        );
+                    } else if (checkShouldUseOuterOb(obj)) {
+                        if (!tryGetObjectOBBCorners(obj, dynPoly) || !isValidQuad(dynPoly)) {
+                            dynPoly[0] = ccp(r.getMinX(), r.getMinY());
+                            dynPoly[1] = ccp(r.getMaxX(), r.getMinY());
+                            dynPoly[2] = ccp(r.getMaxX(), r.getMaxY());
+                            dynPoly[3] = ccp(r.getMinX(), r.getMaxY());
+                        }
+                        float ox0 = std::min({ dynPoly[0].x, dynPoly[1].x, dynPoly[2].x, dynPoly[3].x });
+                        float ox1 = std::max({ dynPoly[0].x, dynPoly[1].x, dynPoly[2].x, dynPoly[3].x });
+                        float oy0 = std::min({ dynPoly[0].y, dynPoly[1].y, dynPoly[2].y, dynPoly[3].y });
+                        float oy1 = std::max({ dynPoly[0].y, dynPoly[1].y, dynPoly[2].y, dynPoly[3].y });
+                        dispatchItem(
+                            obj, kind, ShapeType::OBB,
+                            ox0, oy0, ox1, oy1, (ox0 + ox1) * 0.5f, (oy0 + oy1) * 0.5f, 0.f,
+                            dynPoly, 4, nullptr, -1
+                        );
+                    } else {
+                        if (r.size.width <= 0.f || r.size.height <= 0.f) continue;
+                        dispatchItem(
+                            obj, kind, ShapeType::Rect,
+                            r.getMinX(), r.getMinY(), r.getMaxX(), r.getMaxY(),
+                            r.getMidX(), r.getMidY(), 0.f,
+                            nullptr, 0, nullptr, -1
+                        );
+                    }
                 }
             }
 
             if (!m_waveSolids.empty()) {
                 rebuildStackedSet();
                 auto emitWaveSolids = [&](
-                    PlayerMorphState const& st, ZoneLayer layer,
+                    PlayerMorphState const& st, ZoneLayer layer, int slotIdx,
                     ZonePalette const& pal, CCPoint dt, CCPoint const* dt2
                 ) {
                     for (int pass = 0; pass < 2; pass++) {
                         for (WaveSolidItem const& it : m_waveSolids) {
-                            if (totalZoneVerts() > kMaxZoneVerts) return;
+                            if (m_curZoneVerts > kMaxZoneVerts) return;
                             if ((pass == 0) != it.stacked) continue;
-                            emitCached(it.obj, it.kind, layer,
-                                st, fixRadius, dt, dt2, pal, it.stacked);
+                            HullCacheSlot* slot = (it.staticPolyIdx >= 0)
+                                ? &m_staticPolys[static_cast<size_t>(it.staticPolyIdx)].slots[slotIdx]
+                                : nullptr;
+                            emitZoneDirect(
+                                it.obj, it.kind, it.shape,
+                                it.minX, it.minY, it.maxX, it.maxY,
+                                it.cx, it.cy, it.radius,
+                                it.poly, it.nPoly, slot,
+                                layer, st, fixRadius, dt, dt2, pal, it.stacked
+                            );
                         }
                     }
                 };
-                emitWaveSolids(m_p1State, LayerSolidP1, solPal1, dot1, asymSolid ? nullptr : pDot2);
+                emitWaveSolids(m_p1State, LayerSolidP1, 0, solPal1, dot1, asymSolid ? nullptr : pDot2);
                 if (asymSolid) {
-                    emitWaveSolids(m_p2State, LayerSolidP2, solPal2, dot2, nullptr);
+                    emitWaveSolids(m_p2State, LayerSolidP2, 1, solPal2, dot2, nullptr);
                 }
             }
 
@@ -2130,9 +2607,15 @@ namespace {
             }
 
             if (!isEditMode) {
-                emitPlayerPinpointDot(m_gameLayer->m_player1, m_cfg.p1DotColor, camScale, m_p1State.solidHW);
+                emitPlayerPinpointDot(
+                    m_gameLayer->m_player1, m_cfg.p1DotColor, camScale,
+                    m_p1State.solidHW, m_p1State.solidHH
+                );
                 if (hasDual) {
-                    emitPlayerPinpointDot(m_gameLayer->m_player2, m_cfg.p2DotColor, camScale, m_p2State.solidHW);
+                    emitPlayerPinpointDot(
+                        m_gameLayer->m_player2, m_cfg.p2DotColor, camScale,
+                        m_p2State.solidHW, m_p2State.solidHH
+                    );
                 }
             }
         }
@@ -2165,7 +2648,6 @@ namespace {
             totalVerts += hotCount + fgCount;
             if (totalVerts == 0) return;
 
-            m_gpuVerts.clear();
             m_gpuVerts.resize(totalVerts);
             size_t cursor = 0;
 
@@ -2187,7 +2669,7 @@ namespace {
             DrawSlice hotSlice{};
             if (hotCount > 0) {
                 float pulse = 0.5f + 0.5f * std::sin(m_hotClock * 9.f);
-                GLubyte a = static_cast<GLubyte>(255.f * m_cfg.hotOpacity * (0.35f + 0.65f * pulse));
+                GLubyte a = static_cast<GLubyte>(std::clamp(255.f * m_cfg.hotOpacity * (0.35f + 0.65f * pulse), 0.f, 255.f));
                 for (size_t i = 0; i < hotCount; i++) m_hotVerts[i].a = a;
                 hotSlice = appendSlice(m_hotVerts, hotCount);
             }
@@ -2202,17 +2684,14 @@ namespace {
                 glGenBuffers(1, &m_vbo);
             }
 
-            // КРИТИЧНО: отвязываем чужой VAO до glBindBuffer и glVertexAttribPointer
+            // Отвязываем чужой VAO перед привязкой VBO и настройкой атрибутов
             ccGLBindVAO(0);
             glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
 
-            size_t totalBytes = totalVerts * sizeof(ColorVert);
-            if (totalBytes > m_vboCapBytes) {
-                m_vboCapBytes = totalBytes * 2;
-            }
-            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(m_vboCapBytes), nullptr, GL_STREAM_DRAW);
-            glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(totalBytes), m_gpuVerts.data());
+            // Загружаем ровно столько байт, сколько нужно в этом кадре (без лишней переаллокации буфера)
+            size_t const totalBytes = totalVerts * sizeof(ColorVert);
+            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(totalBytes), m_gpuVerts.data(), GL_STREAM_DRAW);
 
             ccGLEnableVertexAttribs(kCCVertexAttribFlag_Position | kCCVertexAttribFlag_Color);
             glVertexAttribPointer(
@@ -2223,7 +2702,11 @@ namespace {
                 kCCVertexAttrib_Color, 4, GL_UNSIGNED_BYTE, GL_TRUE,
                 sizeof(ColorVert), reinterpret_cast<void const*>(offsetof(ColorVert, r))
             );
+
+            // ГАРАНТИРОВАННОЕ включение альфа-блендинга (синхронизируем кеш Cocos2d-x + реальное состояние OpenGL)
             ccGLBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
             auto drawSlice = [](DrawSlice const& s) {
                 if (s.count > 0) {
@@ -2232,47 +2715,45 @@ namespace {
             };
 
             if (anyZone) {
-                static GLint s_stencilBits = -1;
-                if (s_stencilBits < 0) {
-                    glGetIntegerv(GL_STENCIL_BITS, &s_stencilBits);
-                }
-                GLboolean wasStencil = glIsEnabled(GL_STENCIL_TEST);
-                if (s_stencilBits >= 4 && !wasStencil) {
+                if (m_useStencil) {
                     glEnable(GL_STENCIL_TEST);
                     glStencilMask(0xFF);
                     glClearStencil(0);
-                    glClear(GL_STENCIL_BUFFER_BIT);
+                    bool const multiRef = (m_stencilBits >= 4);
+                    if (multiRef) {
+                        glClear(GL_STENCIL_BUFFER_BIT);
+                    }
                     GLint ref = 1;
+                    bool const zeroFillAlpha = (m_cfg.zoneOpacity == 0);
                     for (int i = 0; i < LayerCount; i++) {
                         if (!layerNonEmpty[i]) continue;
+                        if (!multiRef) {
+                            glClear(GL_STENCIL_BUFFER_BIT);
+                            ref = 1;
+                        }
                         glStencilFunc(GL_NOTEQUAL, ref, 0xFF);
                         glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
-                        drawSlice(fillSlice[i]);
+                        if (fillSlice[i].count > 0) {
+                            if (zeroFillAlpha) {
+                                glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+                                drawSlice(fillSlice[i]);
+                                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                            } else {
+                                drawSlice(fillSlice[i]);
+                            }
+                        }
                         drawSlice(outSlice[i]);
-                        ref++;
-                    }
-                    glStencilFunc(GL_ALWAYS, 0, 0xFF);
-                    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-                    glDisable(GL_STENCIL_TEST);
-                } else if (s_stencilBits > 0 && !wasStencil) {
-                    glEnable(GL_STENCIL_TEST);
-                    glStencilMask(0xFF);
-                    glClearStencil(0);
-                    for (int i = 0; i < LayerCount; i++) {
-                        if (!layerNonEmpty[i]) continue;
-                        glClear(GL_STENCIL_BUFFER_BIT);
-                        glStencilFunc(GL_NOTEQUAL, 1, 0xFF);
-                        glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
-                        drawSlice(fillSlice[i]);
-                        drawSlice(outSlice[i]);
+                        if (multiRef) ref++;
                     }
                     glStencilFunc(GL_ALWAYS, 0, 0xFF);
                     glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
                     glDisable(GL_STENCIL_TEST);
                 } else {
+                    // Без stencil: fillSlice использует zoneOpacity, а outSlice — полая рамка без заливки центра
                     for (int i = 0; i < LayerCount; i++) {
-                        drawSlice(outSlice[i]);
+                        if (!layerNonEmpty[i]) continue;
                         drawSlice(fillSlice[i]);
+                        drawSlice(outSlice[i]);
                     }
                 }
             }
@@ -2283,15 +2764,22 @@ namespace {
         }
     };
 
-    IHOverlayNode* getExistingOverlay(GJBaseGameLayer* layer) {
+    inline IHOverlayNode* getExistingOverlay(GJBaseGameLayer* layer) {
         if (!layer || !layer->m_objectLayer) return nullptr;
+        if (layer == g_lastLayer && g_lastOverlay && g_lastOverlay->m_gameLayer == layer) {
+            return g_lastOverlay;
+        }
         if (auto* child = layer->m_objectLayer->getChildByTag(kOverlayTag)) {
-            return dynamic_cast<IHOverlayNode*>(child);
+            if (auto* ov = dynamic_cast<IHOverlayNode*>(child)) {
+                g_lastLayer = layer;
+                g_lastOverlay = ov;
+                return ov;
+            }
         }
         return nullptr;
     }
 
-    IHOverlayNode* ensureOverlay(GJBaseGameLayer* layer) {
+    inline IHOverlayNode* ensureOverlay(GJBaseGameLayer* layer) {
         if (!layer || !layer->m_objectLayer) return nullptr;
         if (auto* existing = getExistingOverlay(layer)) {
             return existing;
@@ -2304,23 +2792,28 @@ namespace {
     }
 }
 
+$on_mod(Loaded) {
+    installSettingListener();
+}
+
 class $modify(IHPlayerDeath, PlayerObject) {
     void playerDestroyed(bool noEffects) {
         PlayerObject::playerDestroyed(noEffects);
-        if (!getSettingSafe<bool>("death-log", false)) return;
         GJBaseGameLayer* layer = nullptr;
         if (auto* pl = PlayLayer::get()) layer = pl;
         else if (auto* el = LevelEditorLayer::get()) layer = el;
         if (!layer) return;
         if (this != layer->m_player1 && this != layer->m_player2) return;
-        if (auto* ov = ensureOverlay(layer)) {
-            ov->m_deathLogArmed = true;
-            ov->m_deathLogPlayer = (this == layer->m_player2) ? 2 : 1;
-            ov->m_deathLogFound = false;
-            ov->m_deathLogBestDist = 1e9f;
-            ov->m_deathLogObjID = 0;
-            ov->m_deathLogKind = 0;
-        }
+        auto* ov = ensureOverlay(layer);
+        if (!ov) return;
+        ov->syncConfigIfNeeded();
+        if (!ov->m_cfg.deathLog) return;
+        ov->m_deathLogArmed = true;
+        ov->m_deathLogPlayer = (this == layer->m_player2) ? 2 : 1;
+        ov->m_deathLogFound = false;
+        ov->m_deathLogBestDist = 1e9f;
+        ov->m_deathLogObjID = 0;
+        ov->m_deathLogKind = 0;
     }
 };
 
@@ -2407,10 +2900,11 @@ class $modify(IHPauseLayer, PauseLayer) {
 
     void onToggleIH(CCObject* sender) {
         auto* mod = Mod::get();
-        bool next = !getSettingSafe<bool>("enabled", true);
+        bool next = !getBoolSettingSafe(mod, "enabled", true);
         if (hasSettingSafe(mod, "enabled")) {
             mod->setSettingValue<bool>("enabled", next);
         }
+        g_settingsGeneration.fetch_add(1, std::memory_order_relaxed);
         if (auto* item = typeinfo_cast<CCMenuItemSpriteExtra*>(sender)) {
             if (auto* spr = ButtonSprite::create(
                 "IH", "bigFont.fnt",
@@ -2423,7 +2917,7 @@ class $modify(IHPauseLayer, PauseLayer) {
         }
         if (auto* pl = PlayLayer::get()) {
             if (auto* ov = ensureOverlay(pl)) {
-                ov->m_cfg.reload();
+                ov->syncConfigIfNeeded(true);
                 if (!next) {
                     ov->syncPlayerOpacity(false);
                 }
@@ -2433,8 +2927,9 @@ class $modify(IHPauseLayer, PauseLayer) {
 
     void customSetup() {
         PauseLayer::customSetup();
-        if (!getSettingSafe<bool>("pause-button", true)) return;
-        bool en = getSettingSafe<bool>("enabled", true);
+        auto* mod = Mod::get();
+        if (!getBoolSettingSafe(mod, "pause-button", true)) return;
+        bool en = getBoolSettingSafe(mod, "enabled", true);
         auto* spr = ButtonSprite::create(
             "IH", "bigFont.fnt",
             en ? "GJ_button_01.png" : "GJ_button_06.png",

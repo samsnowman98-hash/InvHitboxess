@@ -1,17 +1,48 @@
 {
-	"geode": "{{ geode }}",
-	"gd": {
-		"win": "2.2091",
-		"android": "2.2091",
-		"mac": "2.2091",
-		"ios": "2.2091"
-	},
-	"id": "{{ id }}",
-	"name": "{{ name }}",
-	"version": "{{ version }}",
-	"developer": "{{ developer }}",
-	"description": "{{ description }}",
-	"dependencies": {
-		"geode.node-ids": ">=v1.23.3"
-	}
+  "geode": "4.0.0",
+  "gd": {
+    "win": "2.2081",
+    "android": "2.2081",
+    "mac": "2.2081"
+  },
+  "id": "yourname.inversive-hitbox",
+  "name": "Inversive Hitbox",
+  "version": "v1.0.0",
+  "developer": "YourName",
+  "description": "Shows only the player's center dots and the red zone where the center would cause death.",
+  "settings": {
+    "enabled": {
+      "type": "bool",
+      "name": "Включить",
+      "default": true
+    },
+    "zone-opacity": {
+      "type": "int",
+      "name": "Прозрачность красной зоны",
+      "default": 90,
+      "min": 0,
+      "max": 255,
+      "control": { "slider": true }
+    },
+    "dot-size": {
+      "type": "float",
+      "name": "Размер точки",
+      "default": 3.0,
+      "min": 1.0,
+      "max": 10.0
+    },
+    "extra-margin": {
+      "type": "float",
+      "name": "Запас за экраном (юниты)",
+      "default": 120.0,
+      "min": 0.0,
+      "max": 600.0
+    },
+    "hide-player": {
+      "type": "bool",
+      "name": "Скрывать иконку игрока",
+      "default": true
+    }
+  },
+  "dependencies": []
 }

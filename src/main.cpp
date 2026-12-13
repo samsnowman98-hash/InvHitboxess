@@ -131,7 +131,6 @@ namespace {
         }
     };
 
-    // Буфер для переноса трейла из PlayLayer -> LevelEditorLayer при нажатии Edit в паузе
     struct TrailSample {
         CCPoint pos;
         float time = 0.f;
@@ -146,7 +145,7 @@ namespace {
     SavedEditorTrail g_savedTrail;
 
     // -----------------------------------------------------------------
-    // Безопасные C++20/23-хелперы для чтения полей GD 2.2091
+    // Безопасные хелперы для чтения полей GD 2.2091
     // -----------------------------------------------------------------
 
     template <typename T>
@@ -200,39 +199,65 @@ namespace {
         return true;
     }
 
-    // Получает точный неповёрнутый хитбокс объекта (со всеми смещениями, сжатием шипов и scale)
-    CCRect getExactUnrotatedRect(GameObject* obj) {
-        float rot = obj->getRotation();
-        if (std::abs(rot) < 0.05f) {
-            return obj->getObjectRect();
-        }
+    // -----------------------------------------------------------------
+    // ГЕОМЕТРИЯ: истинный неповёрнутый хитбокс + корректное вращение
+    // -----------------------------------------------------------------
+
+    // getObjectRect() в 2.2 для повёрнутого объекта возвращает УЖЕ ПОВЁРНУТЫЙ AABB.
+    // Чтобы получить честный неповёрнутый хитбокс (с реальными смещениями и
+    // сжатием шипов), обнуляем поворот через штатные виртуальные сеттеры,
+    // снимаем rect и сразу восстанавливаем. Работает и для Rotate Trigger.
+    CCRect getTrueUnrotatedRect(GameObject* obj) {
         float savedRX = obj->getRotationX();
         float savedRY = obj->getRotationY();
-        obj->CCNode::setRotationX(0.f);
-        obj->CCNode::setRotationY(0.f);
+        if (std::abs(savedRX) < 0.001f && std::abs(savedRY) < 0.001f) {
+            return obj->getObjectRect();
+        }
+        obj->setRotationX(0.f);
+        obj->setRotationY(0.f);
         CCRect r = obj->getObjectRect();
-        obj->CCNode::setRotationX(savedRX);
-        obj->CCNode::setRotationY(savedRY);
+        obj->setRotationX(savedRX);
+        obj->setRotationY(savedRY);
         return r;
     }
 
-    CCPoint rotatePointAround(CCPoint pt, CCPoint pivot, float cosA, float sinA) {
+    // Поворот точки вокруг pivot ПО ЧАСОВОЙ (конвенция cocos/GD: rotation > 0 = по часовой)
+    CCPoint rotatePointAroundCW(CCPoint pt, CCPoint pivot, float rotDegrees) {
+        float a = -rotDegrees * kPi / 180.f;
+        float ca = std::cos(a);
+        float sa = std::sin(a);
         float dx = pt.x - pivot.x;
         float dy = pt.y - pivot.y;
         return ccp(
-            pivot.x + (dx * cosA - dy * sinA),
-            pivot.y + (dx * sinA + dy * cosA)
+            pivot.x + (dx * ca - dy * sa),
+            pivot.y + (dx * sa + dy * ca)
         );
     }
 
-    // Точные 3 вершины уклона (Slope) с учётом flipX, flipY, scale и произвольного угла (включая Rotate Trigger)
+    // 4 точных угла хитбокса с учётом поворота (Rotate Trigger, 90/180/270, любые углы)
+    void getObjectHitboxCorners(GameObject* obj, CCPoint out[4]) {
+        CCRect r = getTrueUnrotatedRect(obj);
+        out[0] = ccp(r.getMinX(), r.getMinY());
+        out[1] = ccp(r.getMaxX(), r.getMinY());
+        out[2] = ccp(r.getMaxX(), r.getMaxY());
+        out[3] = ccp(r.getMinX(), r.getMaxY());
+
+        float rot = obj->getRotationX(); // равен getRotation() у обычных объектов
+        if (std::abs(rot) >= 0.05f) {
+            CCPoint pivot = obj->getPosition();
+            for (int i = 0; i < 4; i++) {
+                out[i] = rotatePointAroundCW(out[i], pivot, rot);
+            }
+        }
+    }
+
+    // Точные 3 вершины уклона (Slope): честный rect + flipX/flipY + поворот по часовой
     void getSlopeTriangle(GameObject* obj, CCPoint out[3]) {
-        CCRect r = getExactUnrotatedRect(obj);
+        CCRect r = getTrueUnrotatedRect(obj);
 
         bool fx = obj->isFlipX() ^ (obj->getScaleX() < 0.f);
         bool fy = obj->isFlipY() ^ (obj->getScaleY() < 0.f);
 
-        // Базовый уклон в GD при (rot=0, fx=0, fy=0): /| (плоский низ, вертикальная стенка справа)
         float minX = r.getMinX(), maxX = r.getMaxX();
         float minY = r.getMinY(), maxY = r.getMaxY();
 
@@ -241,19 +266,17 @@ namespace {
         CCPoint tr = ccp(maxX, maxY);
         CCPoint tl = ccp(minX, maxY);
 
+        // Базовый уклон: /| (низ плоский, стенка справа)
         if (!fx && !fy)      { out[0] = bl; out[1] = br; out[2] = tr; }
         else if (fx && !fy)  { out[0] = bl; out[1] = br; out[2] = tl; }
         else if (!fx && fy)  { out[0] = tl; out[1] = tr; out[2] = br; }
         else                 { out[0] = tl; out[1] = tr; out[2] = bl; }
 
-        float rot = obj->getRotation();
+        float rot = obj->getRotationX();
         if (std::abs(rot) >= 0.05f) {
             CCPoint pivot = obj->getPosition();
-            float a = -rot * kPi / 180.f;
-            float ca = std::cos(a);
-            float sa = std::sin(a);
             for (int i = 0; i < 3; i++) {
-                out[i] = rotatePointAround(out[i], pivot, ca, sa);
+                out[i] = rotatePointAroundCW(out[i], pivot, rot);
             }
         }
     }
@@ -337,7 +360,7 @@ namespace {
     }
 
     // -----------------------------------------------------------------
-    // Быстрое построение геометрии суммы Минковского без аллокаций в куче
+    // Построение геометрии суммы Минковского
     // -----------------------------------------------------------------
 
     inline void pushTriangle(
@@ -464,7 +487,7 @@ namespace {
     struct PlayerMorphState {
         bool initialized = false;
         float hazardHW = 15.f, hazardHH = 15.f;
-        float solidHW  = 4.5f, solidHH  = 4.5f;
+        float solidHW  = 15.f, solidHH  = 15.f;
         float interHW  = 15.f, interHH  = 15.f;
 
         float trailClock = 0.f;
@@ -499,10 +522,13 @@ namespace {
             float fullHW = alreadyWaveShrunk ? (15.f * vSize) : (rawW * 0.5f);
             float fullHH = alreadyWaveShrunk ? (15.f * vSize) : (rawH * 0.5f);
 
+            // Хазарды: полный бокс у всех форм, у волны — внутренний маленький
             float targetHazHW   = p->m_isDart ? (fullHW * 0.3f) : fullHW;
             float targetHazHH   = p->m_isDart ? (fullHH * 0.3f) : fullHH;
-            float targetSolidHW = fullHW * 0.3f;
-            float targetSolidHH = fullHH * 0.3f;
+            // Твёрдые блоки: всегда полный бокс (реальная граница остановки у стены)
+            float targetSolidHW = fullHW;
+            float targetSolidHH = fullHH;
+            // Интерактив (орбы, порталы, пады): полный бокс
             float targetInterHW = fullHW;
             float targetInterHH = fullHH;
 
@@ -590,7 +616,7 @@ namespace {
             }
             m_fgVerts.reserve(2048);
 
-            // Восстанавливаем трейл, если перешли из PlayLayer -> Edit Level
+            // Восстанавливаем трейл при переходе PlayLayer -> Edit Level
             if (typeinfo_cast<LevelEditorLayer*>(layer) && g_savedTrail.pendingRestore) {
                 m_p1State.trail = std::move(g_savedTrail.p1);
                 m_p1State.trailHead = 0;
@@ -667,7 +693,6 @@ namespace {
             bool isEditor = (editor != nullptr);
             bool isEditMode = isEditor && !checkEditorPlaying(editor);
 
-            // В редакторе сбрасываем трейл ТОЛЬКО при новом запуске тестирования
             if (isEditor) {
                 bool isPlaying = !isEditMode;
                 if (isPlaying && !m_wasEditorPlaying) {
@@ -723,11 +748,11 @@ namespace {
             bool doOut = m_cfg.zoneOutline && m_cfg.outlineOpacity > 0 && m_cfg.outlineWidth > 0.01f;
             float ow = doOut ? m_cfg.outlineWidth : 0.f;
 
-            // Внутренняя заливка сдвигается внутрь на ow, чтобы внешняя граница была строго на (hw, hh)
+            // Заливка сдвинута внутрь: внешний край обводки = точная граница смерти
             float fillHW = std::max(0.f, hw - ow);
             float fillHH = std::max(0.f, hh - ow);
 
-            // 1. Треугольные уклоны (Slope)
+            // 1. Треугольные уклоны (Slope) — честный треугольник + поворот
             if (kind == ObjKind::SlopeHazard || kind == ObjKind::SlopeSolid) {
                 CCPoint tri[3];
                 getSlopeTriangle(obj, tri);
@@ -740,10 +765,10 @@ namespace {
                 return;
             }
 
-            // 2. Круглые объекты (пилы, круглые хазарды и кольца с радиусом)
+            // 2. Круглые объекты (пилы) — поворот не влияет на круг
             float R = obj->getObjectRadius();
             if (R > 0.f) {
-                auto rect = obj->getObjectRect();
+                CCRect rect = obj->getObjectRect();
                 float cx = rect.getMidX();
                 float cy = rect.getMidY();
                 if (doOut) {
@@ -756,10 +781,10 @@ namespace {
                 return;
             }
 
-            // 3. Неповёрнутый объект (rot == 0)
-            float rot = obj->getRotation();
+            // 3. Неповёрнутый объект: getObjectRect точен как есть
+            float rot = obj->getRotationX();
             if (std::abs(rot) < 0.05f) {
-                auto rect = obj->getObjectRect();
+                CCRect rect = obj->getObjectRect();
                 if (doOut) {
                     pushQuad(
                         fillBuf,
@@ -784,20 +809,10 @@ namespace {
                 return;
             }
 
-            // 4. Повёрнутый объект (включая 90/180/270 и Rotate Trigger):
-            // берём точный неповёрнутый хитбокс и вращаем вокруг его реального pivot (getPosition)
-            CCRect unrotRect = getExactUnrotatedRect(obj);
-            CCPoint pivot = obj->getPosition();
-            float a = -rot * kPi / 180.f;
-            float ca = std::cos(a);
-            float sa = std::sin(a);
-
-            CCPoint corners[4] = {
-                rotatePointAround(ccp(unrotRect.getMinX(), unrotRect.getMinY()), pivot, ca, sa),
-                rotatePointAround(ccp(unrotRect.getMaxX(), unrotRect.getMinY()), pivot, ca, sa),
-                rotatePointAround(ccp(unrotRect.getMaxX(), unrotRect.getMaxY()), pivot, ca, sa),
-                rotatePointAround(ccp(unrotRect.getMinX(), unrotRect.getMaxY()), pivot, ca, sa)
-            };
+            // 4. Повёрнутый объект: истинный неповёрнутый хитбокс, затем ОДНО
+            // вращение по часовой вокруг реальной позиции объекта
+            CCPoint corners[4];
+            getObjectHitboxCorners(obj, corners);
 
             if (doOut) {
                 emitPolygonMinkowski(fillBuf, corners, 4, fillHW, fillHH, fillCol);
@@ -931,7 +946,7 @@ namespace {
 
             if (isEditMode && !m_p1State.initialized) {
                 m_p1State.hazardHW = 15.f; m_p1State.hazardHH = 15.f;
-                m_p1State.solidHW  = 4.5f; m_p1State.solidHH  = 4.5f;
+                m_p1State.solidHW  = 15.f; m_p1State.solidHH  = 15.f;
                 m_p1State.interHW  = 15.f; m_p1State.interHH  = 15.f;
                 m_p1State.initialized = true;
             }

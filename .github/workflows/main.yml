@@ -26,12 +26,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install NDK 27 (Android only)
+      - name: Replace NDK 29 with NDK 27 (Android only)
         if: startsWith(matrix.config.target, 'Android')
         run: |
-          echo "y" | $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager "ndk;27.2.12479018"
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> $GITHUB_ENV
-          echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> $GITHUB_ENV
+          SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          echo "y" | "$SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+          rm -rf "$SDK/ndk/29.0.14206865"
+          rm -rf "$SDK/ndk-bundle"
+          ls "$SDK/ndk"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/27.2.12479018" >> $GITHUB_ENV
+          echo "ANDROID_NDK_ROOT=$SDK/ndk/27.2.12479018" >> $GITHUB_ENV
+          echo "ANDROID_NDK=$SDK/ndk/27.2.12479018" >> $GITHUB_ENV
+          echo "CMAKE_ANDROID_NDK=$SDK/ndk/27.2.12479018" >> $GITHUB_ENV
 
       - name: Build the mod
         uses: geode-sdk/build-geode-mod@main

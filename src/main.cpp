@@ -15,7 +15,6 @@ namespace {
     constexpr float kPi = 3.14159265358979323846f;
     constexpr int kOverlayTag = 0x49484F56; // "IHOV"
 
-    // Плотно упакованная вершина (12 байт) для быстрого пакетного рендера в OpenGL
     struct ColorVert {
         float x;
         float y;
@@ -26,10 +25,9 @@ namespace {
     };
     static_assert(sizeof(ColorVert) == 12, "ColorVert must be 12 bytes");
 
-    // Таблицы синусов/косинусов без вычисления тригонометрии каждый кадр
     struct TrigLUT {
         static constexpr int kCircleSegs = 24;
-        static constexpr int kQuadArcSegs = 8; // 32 вершины для плавного скругления пил
+        static constexpr int kQuadArcSegs = 8;
 
         std::array<float, kCircleSegs> circleCos{};
         std::array<float, kCircleSegs> circleSin{};
@@ -60,14 +58,13 @@ namespace {
         return s_lut;
     }
 
-    // Слои отрисовки (снизу вверх)
     enum ZoneLayer : int {
-        LayerInteractive = 0, // Зелёный: порталы, пады, монеты, триггеры (в редакторе)
-        LayerOrb         = 1, // Тёмно-зелёный: орбы
-        LayerSolidP1     = 2, // Синий: твёрдые блоки и уклоны (P1)
-        LayerSolidP2     = 3, // Оранжевый: твёрдые блоки P2 (только при разных хитбоксах в дуале)
-        LayerHazardP1    = 4, // Красный: шипы, пилы, хазарды (P1)
-        LayerHazardP2    = 5, // Фиолетовый: хазарды P2 (только при разных хитбоксах в дуале)
+        LayerInteractive = 0,
+        LayerOrb         = 1,
+        LayerSolidP1     = 2,
+        LayerSolidP2     = 3,
+        LayerHazardP1    = 4,
+        LayerHazardP2    = 5,
         LayerCount       = 6
     };
 
@@ -134,6 +131,20 @@ namespace {
         }
     };
 
+    // Буфер для переноса трейла из PlayLayer -> LevelEditorLayer при нажатии Edit в паузе
+    struct TrailSample {
+        CCPoint pos;
+        float time = 0.f;
+        bool breakBefore = false;
+    };
+
+    struct SavedEditorTrail {
+        bool pendingRestore = false;
+        std::vector<TrailSample> p1;
+        std::vector<TrailSample> p2;
+    };
+    SavedEditorTrail g_savedTrail;
+
     // -----------------------------------------------------------------
     // Безопасные C++20/23-хелперы для чтения полей GD 2.2091
     // -----------------------------------------------------------------
@@ -189,105 +200,61 @@ namespace {
         return true;
     }
 
-    template <typename OBB>
-    bool extractOBBCorners(OBB* obb, CCPoint out[4]) {
-        if (!obb) return false;
-        if constexpr (requires { obb->m_corners; }) {
-            out[0] = obb->m_corners[0];
-            out[1] = obb->m_corners[1];
-            out[2] = obb->m_corners[2];
-            out[3] = obb->m_corners[3];
-            return true;
-        } else if constexpr (requires { obb->m_p1; obb->m_p2; obb->m_p3; obb->m_p4; }) {
-            out[0] = obb->m_p1;
-            out[1] = obb->m_p2;
-            out[2] = obb->m_p3;
-            out[3] = obb->m_p4;
-            return true;
-        } else if constexpr (requires { obb->m_p1_1; obb->m_p1_2; obb->m_p1_3; obb->m_p1_4; }) {
-            out[0] = obb->m_p1_1;
-            out[1] = obb->m_p1_2;
-            out[2] = obb->m_p1_3;
-            out[3] = obb->m_p1_4;
-            return true;
-        }
-        return false;
-    }
-
-    template <typename T>
-    bool tryGetOBBCorners(T* obj, bool forceUpdate, CCPoint out[4]) {
-        if constexpr (requires { obj->updateOrientedBox(); }) {
-            if (forceUpdate) {
-                obj->updateOrientedBox();
-            }
-        }
-        OBB2D* obb = nullptr;
-        if constexpr (requires { obj->m_OBB2D; }) {
-            obb = obj->m_OBB2D;
-        }
-        if (!obb) {
-            if constexpr (requires { obj->getOrientedBox(); }) {
-                obb = obj->getOrientedBox();
-            }
-        }
-        return extractOBBCorners(obb, out);
-    }
-
-    template <typename T>
-    CCSize getUnrotatedObjSize(T* obj, CCRect const& fallbackRect) {
-        if constexpr (requires { obj->m_width; obj->m_height; }) {
-            if (obj->m_width > 0.f && obj->m_height > 0.f) {
-                return {
-                    obj->m_width * std::abs(obj->getScaleX()),
-                    obj->m_height * std::abs(obj->getScaleY())
-                };
-            }
-        }
-        return fallbackRect.size;
-    }
-
-    // 3 реальные вершины треугольного уклона (Slope) с учётом произвольного поворота, Rotate Trigger, flipX, flipY и scale
-    void getSlopeTriangle(GameObject* obj, CCRect const& r, CCPoint out[3]) {
+    // Получает точный неповёрнутый хитбокс объекта (со всеми смещениями, сжатием шипов и scale)
+    CCRect getExactUnrotatedRect(GameObject* obj) {
         float rot = obj->getRotation();
-        float mod90 = std::abs(std::fmod(rot, 90.f));
-        bool isAxisAligned = (mod90 < 0.05f || mod90 > 89.95f);
-
-        if (isAxisAligned) {
-            if constexpr (requires { obj->slopeFloorTop(); obj->slopeWallLeft(); }) {
-                bool floorTop = obj->slopeFloorTop();
-                bool wallLeft = obj->slopeWallLeft();
-                CCPoint bl = ccp(r.getMinX(), r.getMinY());
-                CCPoint br = ccp(r.getMaxX(), r.getMinY());
-                CCPoint tr = ccp(r.getMaxX(), r.getMaxY());
-                CCPoint tl = ccp(r.getMinX(), r.getMaxY());
-                if (floorTop && !wallLeft)       { out[0] = bl; out[1] = br; out[2] = tr; }
-                else if (floorTop && wallLeft)   { out[0] = bl; out[1] = br; out[2] = tl; }
-                else if (!floorTop && !wallLeft) { out[0] = tl; out[1] = tr; out[2] = br; }
-                else                             { out[0] = tl; out[1] = tr; out[2] = bl; }
-                return;
-            }
+        if (std::abs(rot) < 0.05f) {
+            return obj->getObjectRect();
         }
+        float savedRX = obj->getRotationX();
+        float savedRY = obj->getRotationY();
+        obj->CCNode::setRotationX(0.f);
+        obj->CCNode::setRotationY(0.f);
+        CCRect r = obj->getObjectRect();
+        obj->CCNode::setRotationX(savedRX);
+        obj->CCNode::setRotationY(savedRY);
+        return r;
+    }
 
-        float nx[3] = { -1.f,  1.f, 1.f };
-        float ny[3] = { -1.f, -1.f, 1.f };
+    CCPoint rotatePointAround(CCPoint pt, CCPoint pivot, float cosA, float sinA) {
+        float dx = pt.x - pivot.x;
+        float dy = pt.y - pivot.y;
+        return ccp(
+            pivot.x + (dx * cosA - dy * sinA),
+            pivot.y + (dx * sinA + dy * cosA)
+        );
+    }
+
+    // Точные 3 вершины уклона (Slope) с учётом flipX, flipY, scale и произвольного угла (включая Rotate Trigger)
+    void getSlopeTriangle(GameObject* obj, CCPoint out[3]) {
+        CCRect r = getExactUnrotatedRect(obj);
+
         bool fx = obj->isFlipX() ^ (obj->getScaleX() < 0.f);
         bool fy = obj->isFlipY() ^ (obj->getScaleY() < 0.f);
 
-        CCSize rawSize = getUnrotatedObjSize(obj, r);
-        float hw = rawSize.width * 0.5f;
-        float hh = rawSize.height * 0.5f;
+        // Базовый уклон в GD при (rot=0, fx=0, fy=0): /| (плоский низ, вертикальная стенка справа)
+        float minX = r.getMinX(), maxX = r.getMaxX();
+        float minY = r.getMinY(), maxY = r.getMaxY();
 
-        float a = -rot * kPi / 180.f;
-        float ca = std::cos(a);
-        float sa = std::sin(a);
+        CCPoint bl = ccp(minX, minY);
+        CCPoint br = ccp(maxX, minY);
+        CCPoint tr = ccp(maxX, maxY);
+        CCPoint tl = ccp(minX, maxY);
 
-        float cx = r.getMidX();
-        float cy = r.getMidY();
+        if (!fx && !fy)      { out[0] = bl; out[1] = br; out[2] = tr; }
+        else if (fx && !fy)  { out[0] = bl; out[1] = br; out[2] = tl; }
+        else if (!fx && fy)  { out[0] = tl; out[1] = tr; out[2] = br; }
+        else                 { out[0] = tl; out[1] = tr; out[2] = bl; }
 
-        for (int i = 0; i < 3; i++) {
-            float x = (fx ? -nx[i] : nx[i]) * hw;
-            float y = (fy ? -ny[i] : ny[i]) * hh;
-            out[i] = ccp(cx + (x * ca - y * sa), cy + (x * sa + y * ca));
+        float rot = obj->getRotation();
+        if (std::abs(rot) >= 0.05f) {
+            CCPoint pivot = obj->getPosition();
+            float a = -rot * kPi / 180.f;
+            float ca = std::cos(a);
+            float sa = std::sin(a);
+            for (int i = 0; i < 3; i++) {
+                out[i] = rotatePointAround(out[i], pivot, ca, sa);
+            }
         }
     }
 
@@ -388,6 +355,7 @@ namespace {
         float minX, float minY, float maxX, float maxY,
         ccColor4B col
     ) {
+        if (maxX <= minX || maxY <= minY) return;
         buf.push_back({ minX, minY, col.r, col.g, col.b, col.a });
         buf.push_back({ maxX, minY, col.r, col.g, col.b, col.a });
         buf.push_back({ maxX, maxY, col.r, col.g, col.b, col.a });
@@ -412,6 +380,7 @@ namespace {
         float cx, float cy, float R, float hw, float hh,
         ccColor4B col
     ) {
+        if (R <= 0.f && (hw <= 0.f || hh <= 0.f)) return;
         auto const& lut = getLUT();
         constexpr int kPerQuad = TrigLUT::kQuadArcSegs + 1;
         CCPoint poly[kPerQuad * 4];
@@ -491,12 +460,6 @@ namespace {
     // -----------------------------------------------------------------
     // Состояние анимации хитбокса и следа для каждого игрока
     // -----------------------------------------------------------------
-
-    struct TrailSample {
-        CCPoint pos;
-        float time = 0.f;
-        bool breakBefore = false;
-    };
 
     struct PlayerMorphState {
         bool initialized = false;
@@ -591,8 +554,7 @@ namespace {
     };
 
     // -----------------------------------------------------------------
-    // IHOverlayNode: живёт внутри m_objectLayer, рисует напрямую в OpenGL
-    // со Stencil-буфером (без CCRenderTexture, без швов и без зависаний при сворачивании)
+    // IHOverlayNode
     // -----------------------------------------------------------------
 
     class IHOverlayNode : public CCNode {
@@ -627,6 +589,16 @@ namespace {
                 m_outlineVerts[i].reserve(4096);
             }
             m_fgVerts.reserve(2048);
+
+            // Восстанавливаем трейл, если перешли из PlayLayer -> Edit Level
+            if (typeinfo_cast<LevelEditorLayer*>(layer) && g_savedTrail.pendingRestore) {
+                m_p1State.trail = std::move(g_savedTrail.p1);
+                m_p1State.trailHead = 0;
+                m_p2State.trail = std::move(g_savedTrail.p2);
+                m_p2State.trailHead = 0;
+                g_savedTrail.pendingRestore = false;
+            }
+
             this->scheduleUpdate();
             return true;
         }
@@ -695,7 +667,7 @@ namespace {
             bool isEditor = (editor != nullptr);
             bool isEditMode = isEditor && !checkEditorPlaying(editor);
 
-            // В редакторе сбрасываем след ТОЛЬКО при новом запуске тестирования
+            // В редакторе сбрасываем трейл ТОЛЬКО при новом запуске тестирования
             if (isEditor) {
                 bool isPlaying = !isEditMode;
                 if (isPlaying && !m_wasEditorPlaying) {
@@ -733,7 +705,6 @@ namespace {
                     m_cfg.trailLength
                 );
             } else if (!isEditMode) {
-                // В режиме паузы тестирования редактора сохраняем след P2, сбрасываем только если дуал выключен во время игры
                 m_p2State.trail.clear();
                 m_p2State.trailHead = 0;
             }
@@ -750,73 +721,90 @@ namespace {
             auto& fillBuf = m_fillVerts[layer];
             auto& outBuf  = m_outlineVerts[layer];
             bool doOut = m_cfg.zoneOutline && m_cfg.outlineOpacity > 0 && m_cfg.outlineWidth > 0.01f;
-            float ow = m_cfg.outlineWidth;
+            float ow = doOut ? m_cfg.outlineWidth : 0.f;
 
-            auto rect = obj->getObjectRect();
+            // Внутренняя заливка сдвигается внутрь на ow, чтобы внешняя граница была строго на (hw, hh)
+            float fillHW = std::max(0.f, hw - ow);
+            float fillHH = std::max(0.f, hh - ow);
 
             // 1. Треугольные уклоны (Slope)
             if (kind == ObjKind::SlopeHazard || kind == ObjKind::SlopeSolid) {
                 CCPoint tri[3];
-                getSlopeTriangle(obj, rect, tri);
-                emitPolygonMinkowski(fillBuf, tri, 3, hw, hh, fillCol);
-                if (doOut) emitPolygonMinkowski(outBuf, tri, 3, hw + ow, hh + ow, outCol);
+                getSlopeTriangle(obj, tri);
+                if (doOut) {
+                    emitPolygonMinkowski(fillBuf, tri, 3, fillHW, fillHH, fillCol);
+                    emitPolygonMinkowski(outBuf, tri, 3, hw, hh, outCol);
+                } else {
+                    emitPolygonMinkowski(fillBuf, tri, 3, hw, hh, fillCol);
+                }
                 return;
             }
 
             // 2. Круглые объекты (пилы, круглые хазарды и кольца с радиусом)
             float R = obj->getObjectRadius();
             if (R > 0.f) {
+                auto rect = obj->getObjectRect();
                 float cx = rect.getMidX();
                 float cy = rect.getMidY();
-                emitRoundedRectMinkowski(fillBuf, cx, cy, R, hw, hh, fillCol);
-                if (doOut) emitRoundedRectMinkowski(outBuf, cx, cy, R, hw + ow, hh + ow, outCol);
+                if (doOut) {
+                    float fillR = std::max(0.f, R - ow);
+                    emitRoundedRectMinkowski(fillBuf, cx, cy, fillR, hw, hh, fillCol);
+                    emitRoundedRectMinkowski(outBuf, cx, cy, R, hw, hh, outCol);
+                } else {
+                    emitRoundedRectMinkowski(fillBuf, cx, cy, R, hw, hh, fillCol);
+                }
                 return;
             }
 
             // 3. Неповёрнутый объект (rot == 0)
             float rot = obj->getRotation();
             if (std::abs(rot) < 0.05f) {
-                pushQuad(
-                    fillBuf,
-                    rect.getMinX() - hw, rect.getMinY() - hh,
-                    rect.getMaxX() + hw, rect.getMaxY() + hh,
-                    fillCol
-                );
+                auto rect = obj->getObjectRect();
                 if (doOut) {
                     pushQuad(
+                        fillBuf,
+                        rect.getMinX() - fillHW, rect.getMinY() - fillHH,
+                        rect.getMaxX() + fillHW, rect.getMaxY() + fillHH,
+                        fillCol
+                    );
+                    pushQuad(
                         outBuf,
-                        rect.getMinX() - hw - ow, rect.getMinY() - hh - ow,
-                        rect.getMaxX() + hw + ow, rect.getMaxY() + hh + ow,
+                        rect.getMinX() - hw, rect.getMinY() - hh,
+                        rect.getMaxX() + hw, rect.getMaxY() + hh,
                         outCol
+                    );
+                } else {
+                    pushQuad(
+                        fillBuf,
+                        rect.getMinX() - hw, rect.getMinY() - hh,
+                        rect.getMaxX() + hw, rect.getMaxY() + hh,
+                        fillCol
                     );
                 }
                 return;
             }
 
-            // 4. Повёрнутый объект (включая 90/180/270 и Rotate Trigger)
-            CCPoint corners[4];
-            if (!tryGetOBBCorners(obj, true, corners)) {
-                CCSize rawSize = getUnrotatedObjSize(obj, rect);
-                float rx = rawSize.width * 0.5f;
-                float ry = rawSize.height * 0.5f;
-                float cx = rect.getMidX();
-                float cy = rect.getMidY();
-                float a = -rot * kPi / 180.f;
-                float ca = std::cos(a);
-                float sa = std::sin(a);
-                CCPoint local[4] = {
-                    ccp(-rx, -ry), ccp(rx, -ry), ccp(rx, ry), ccp(-rx, ry)
-                };
-                for (int i = 0; i < 4; i++) {
-                    corners[i] = ccp(
-                        cx + (local[i].x * ca - local[i].y * sa),
-                        cy + (local[i].x * sa + local[i].y * ca)
-                    );
-                }
-            }
+            // 4. Повёрнутый объект (включая 90/180/270 и Rotate Trigger):
+            // берём точный неповёрнутый хитбокс и вращаем вокруг его реального pivot (getPosition)
+            CCRect unrotRect = getExactUnrotatedRect(obj);
+            CCPoint pivot = obj->getPosition();
+            float a = -rot * kPi / 180.f;
+            float ca = std::cos(a);
+            float sa = std::sin(a);
 
-            emitPolygonMinkowski(fillBuf, corners, 4, hw, hh, fillCol);
-            if (doOut) emitPolygonMinkowski(outBuf, corners, 4, hw + ow, hh + ow, outCol);
+            CCPoint corners[4] = {
+                rotatePointAround(ccp(unrotRect.getMinX(), unrotRect.getMinY()), pivot, ca, sa),
+                rotatePointAround(ccp(unrotRect.getMaxX(), unrotRect.getMinY()), pivot, ca, sa),
+                rotatePointAround(ccp(unrotRect.getMaxX(), unrotRect.getMaxY()), pivot, ca, sa),
+                rotatePointAround(ccp(unrotRect.getMinX(), unrotRect.getMaxY()), pivot, ca, sa)
+            };
+
+            if (doOut) {
+                emitPolygonMinkowski(fillBuf, corners, 4, fillHW, fillHH, fillCol);
+                emitPolygonMinkowski(outBuf, corners, 4, hw, hh, outCol);
+            } else {
+                emitPolygonMinkowski(fillBuf, corners, 4, hw, hh, fillCol);
+            }
         }
 
         void emitTrailRibbon(
@@ -842,7 +830,6 @@ namespace {
                 CCPoint p1 = s1.pos;
                 CCPoint p2 = s2.pos;
 
-                // Отсечение сегментов следа за пределами экрана (критично для длинных уровней в редакторе)
                 if (std::max(p1.x, p2.x) < vMinX || std::min(p1.x, p2.x) > vMaxX ||
                     std::max(p1.y, p2.y) < vMinY || std::min(p1.y, p2.y) > vMaxY) {
                     continue;
@@ -1001,7 +988,6 @@ namespace {
             if (m_gameLayer->m_objects && (fillA > 0 || (m_cfg.zoneOutline && outA > 0))) {
                 for (auto* obj : CCArrayExt<GameObject*>(m_gameLayer->m_objects)) {
                     if (!obj) continue;
-                    // Быстрый пропуск декораций и объектов за экраном ДО тяжёлого classifyObject
                     if (static_cast<int>(obj->m_objectType) == 7) continue;
 
                     float px = obj->getPositionX();
@@ -1091,7 +1077,6 @@ namespace {
                 }
             }
 
-            // След рисуется и в игре, и в редакторе (даже после остановки тестирования)
             if (m_cfg.showTrail) {
                 float trailWidth = std::max(0.35f, m_cfg.dotSize * 0.35f);
                 emitTrailRibbon(m_p1State, m_cfg.p1DotColor, trailWidth, isEditor, view);
@@ -1223,6 +1208,17 @@ class $modify(IHPlayLayer, PlayLayer) {
 };
 
 class $modify(IHPauseLayer, PauseLayer) {
+    void onEdit(CCObject* sender) {
+        if (auto* pl = PlayLayer::get()) {
+            if (auto* ov = ensureOverlay(pl)) {
+                g_savedTrail.p1 = ov->m_p1State.trail;
+                g_savedTrail.p2 = ov->m_p2State.trail;
+                g_savedTrail.pendingRestore = true;
+            }
+        }
+        PauseLayer::onEdit(sender);
+    }
+
     void onToggleIH(CCObject* sender) {
         auto* mod = Mod::get();
         bool next = !mod->getSettingValue<bool>("enabled");

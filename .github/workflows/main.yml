@@ -33,14 +33,11 @@ jobs:
           echo "y" | "$SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
           rm -rf "$SDK/ndk/29.0.14206865"
           ln -s "$SDK/ndk/27.2.12479018" "$SDK/ndk/29.0.14206865"
-          ls -la "$SDK/ndk"
           test -f "$SDK/ndk/29.0.14206865/build/cmake/android.toolchain.cmake" && echo "toolchain OK"
 
       - name: Build the mod
         uses: geode-sdk/build-geode-mod@main
         with:
-          bindings: geode-sdk/bindings
-          bindings-ref: main
           combine: true
           target: ${{ matrix.config.target }}
 

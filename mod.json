@@ -13,7 +13,7 @@
   "settings": {
     "enabled": { "type": "bool", "name": "Включить", "default": true },
     "zone-opacity": { "type": "int", "name": "Прозрачность красной зоны", "default": 90, "min": 0, "max": 255, "control": { "slider": true } },
-    "dot-size": { "type": "float", "name": "Размер точки", "default": 3.0, "min": 1.0, "max": 10.0 },
+    "dot-size": { "type": "float", "name": "Размер точки", "default": 1.2, "min": 0.3, "max": 5.0 },
     "extra-margin": { "type": "float", "name": "Запас за экраном (юниты)", "default": 120.0, "min": 0.0, "max": 600.0 },
     "hide-player": { "type": "bool", "name": "Скрывать иконку игрока", "default": true }
   }

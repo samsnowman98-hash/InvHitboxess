@@ -453,17 +453,21 @@ namespace {
         return clipConvex(poly, n, shifted, nShifted, out) >= 3;
     }
 
-    // Точка внутри выпуклого CCW-многоугольника? Порог -0.02 делает точку
-    // "на границе" внутренней — важно для лога смертей (в момент смерти
-    // точка стоит ровно на краю зоны).
+    // Точка внутри выпуклого CCW-многоугольника? slack — допуск СНАРУЖИ
+    // границы в юнитах (для гистерезиса подсветки, чтобы она не мигала
+    // на самой границе зоны); -0.02 внутрь — точка "на краю" в момент
+    // смерти считается внутренней (лог смертей).
     template <int kMaxIn>
-    bool pointInConvexPolygon(CCPoint const& pt, CCPoint const (&poly)[kMaxIn], int n) {
+    bool pointInConvexPolygon(
+        CCPoint const& pt, CCPoint const (&poly)[kMaxIn], int n,
+        float slack = 0.02f
+    ) {
         if (n < 3) return false;
         for (int i = 0; i < n; i++) {
             CCPoint const& a = poly[i];
             CCPoint const& b = poly[(i + 1) % n];
             float cross = (b.x - a.x) * (pt.y - a.y) - (b.y - a.y) * (pt.x - a.x);
-            if (cross < -0.02f) return false;
+            if (cross < -slack) return false;
         }
         return true;
     }
@@ -523,6 +527,59 @@ namespace {
     ) {
         for (int i = 1; i + 1 < count; i++) {
             pushTriangle(buf, poly[0], poly[i], poly[i + 1], col);
+        }
+    }
+
+    // Палитра зоны: заливка/обводка + цвета граней блока — "врезание"
+    // (летальная грань) и "можно идти" (проходимая грань).
+    struct ZonePalette {
+        ccColor4B fill;
+        ccColor4B out;
+        ccColor4B lethal;
+        ccColor4B walk;
+    };
+
+    CCPoint polygonCentroid(CCPoint const* p, int n) {
+        CCPoint c = ccp(0.f, 0.f);
+        if (n <= 0) return c;
+        for (int i = 0; i < n; i++) { c.x += p[i].x; c.y += p[i].y; }
+        return ccp(c.x / n, c.y / n);
+    }
+
+    // Полосы по сторонам выпуклого контура (CCW): ребро с наружной
+    // нормалью, близкой к walkN (dot > 0.5), — проходимая грань
+    // (walkCol), остальные — летальные (lethalCol). Полосы идут внутрь
+    // контура шириной bandW. Добавлять в буфер их нужно ДО заливки:
+    // стенсил-дедуп (каждый пиксель красится ровно один раз за слой)
+    // не даст заливке перекрасить полосы, а дубли и пересечения блоков
+    // не будут пересвечивать друг друга — слияние зон ровное.
+    void emitSideBands(
+        std::vector<ColorVert>& buf,
+        CCPoint const* hull, int n,
+        CCPoint const& walkN,
+        float bandW,
+        ccColor4B walkCol,
+        ccColor4B lethalCol
+    ) {
+        if (n < 3 || bandW <= 0.01f) return;
+        CCPoint c = polygonCentroid(hull, n);
+        for (int i = 0; i < n; i++) {
+            CCPoint const& a = hull[i];
+            CCPoint const& b = hull[(i + 1) % n];
+            float ex = b.x - a.x;
+            float ey = b.y - a.y;
+            float len = std::sqrt(ex * ex + ey * ey);
+            if (len < 1e-5f) continue;
+            CCPoint nrm = ccp(ey / len, -ex / len);
+            CCPoint mid = ccp((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
+            if (nrm.x * (mid.x - c.x) + nrm.y * (mid.y - c.y) < 0.f) {
+                nrm = ccp(-nrm.x, -nrm.y);
+            }
+            ccColor4B col = (nrm.x * walkN.x + nrm.y * walkN.y) > 0.5f ? walkCol : lethalCol;
+            CCPoint aIn = ccp(a.x - nrm.x * bandW, a.y - nrm.y * bandW);
+            CCPoint bIn = ccp(b.x - nrm.x * bandW, b.y - nrm.y * bandW);
+            pushTriangle(buf, a, b, bIn, col);
+            pushTriangle(buf, a, bIn, aIn, col);
         }
     }
 
@@ -790,6 +847,9 @@ namespace {
         float hazardHW = 15.f, hazardHH = 15.f;
         float solidHW  = 4.5f, solidHH  = 4.5f;
         float interHW  = 15.f, interHH  = 15.f;
+        // Волна (m_isDart): для неё блоки и слоупы летальны целиком —
+        // зоны блоков красятся красным, все грани считаются "врезанием".
+        bool isWave = false;
 
         float trailClock = 0.f;
         std::vector<TrailSample> trail;
@@ -797,6 +857,7 @@ namespace {
 
         void reset() {
             initialized = false;
+            isWave = false;
             trailClock = 0.f;
             trail.clear();
             trailHead = 0;
@@ -815,6 +876,7 @@ namespace {
 
             float vSize = (p->m_vehicleSize > 0.05f) ? p->m_vehicleSize : 1.f;
             auto pr = p->getObjectRect();
+            isWave = p->m_isDart;
 
             // Внешний бокс игрока: именно с ним GD проверяет смерть от
             // опасностей и активацию объектов. Фоллбэк — только на случай
@@ -934,6 +996,7 @@ namespace {
             // отпечаток входов
             float x = 0.f, y = 0.f, rotX = 0.f, rotY = 0.f, sx = 0.f, sy = 0.f;
             bool fx = false, fy = false, disabled = false, fixRadius = false;
+            bool wave = false; // режим волны у игрока этого слоя
             float exHW = 0.f, exHH = 0.f;
             int kind = -1, layer = -1;
             uint32_t cfgVer = 0;
@@ -1172,12 +1235,13 @@ namespace {
             PlayerMorphState const& st,
             PlayerObject* player,
             bool fixRadius,
-            ccColor4B fillCol,
-            ccColor4B outCol,
+            ZonePalette const& pal,
             ZoneCacheEntry& e
         ) {
             auto& fillBuf = e.fill;
             auto& outBuf  = e.outline;
+            ccColor4B fillCol = pal.fill;
+            ccColor4B outCol  = pal.out;
             (void)layer;
             e.x = obj->getPositionX();
             e.y = obj->getPositionY();
@@ -1211,6 +1275,49 @@ namespace {
             if (isSlope) {
                 CCPoint tri[3];
                 getSlopeTriangle(obj, tri);
+
+                // Слоуп-БЛОК: полосная окраска граней. Диагональ (гипотенуза;
+                // прямой угол треугольника — tri[1]) — проходимая грань
+                // (синяя), катеты — "врезание" (красные). Нормаль гипотенузы
+                // строится из ТЕКУЩИХ вершин: поворот слоупа триггером или в
+                // редакторе меняет нормали, и окраска пересчитывается (кэш
+                // сбрасывается по отпечатку поворота). Волна умирает от
+                // любого касания слоупа — весь он красный.
+                if (kind == ObjKind::SlopeSolid) {
+                    CCPoint hull[64];
+                    int nHull = 0;
+                    {
+                        std::vector<ColorVert> tmp;
+                        emitBoxMinkowski(tmp, tri, 3, exHW, exHH, fillCol, hull, &nHull);
+                    }
+                    if (nHull >= 3) {
+                        float ex2 = tri[2].x - tri[0].x;
+                        float ey2 = tri[2].y - tri[0].y;
+                        float len = std::sqrt(ex2 * ex2 + ey2 * ey2);
+                        CCPoint walkN = ccp(0.f, 1.f);
+                        if (len > 1e-5f) {
+                            CCPoint n1 = ccp(-ey2 / len, ex2 / len);
+                            CCPoint mid = ccp((tri[0].x + tri[2].x) * 0.5f,
+                                              (tri[0].y + tri[2].y) * 0.5f);
+                            if (n1.x * (mid.x - tri[1].x) + n1.y * (mid.y - tri[1].y) < 0.f) {
+                                n1 = ccp(-n1.x, -n1.y);
+                            }
+                            walkN = n1;
+                        }
+                        float bandW = doOut ? ow : std::min(3.f, std::min(exHW, exHH) * 0.6f);
+                        bool wave = st.isWave;
+                        emitSideBands(fillBuf, hull, nHull, walkN, bandW,
+                            wave ? pal.lethal : pal.walk, pal.lethal);
+                        ccColor4B fillC = wave
+                            ? ccColor4B{ pal.lethal.r, pal.lethal.g, pal.lethal.b, fillCol.a }
+                            : fillCol;
+                        pushConvexFan(fillBuf, hull, nHull, fillC);
+                    }
+                    captureHotRecordPoly(e, hull, nHull);
+                    return;
+                }
+
+                // Слоуп-опасность: как раньше — заливка + обводка-кольцо.
                 CCPoint hull[64];
                 int nHull = 0;
                 float fillHW = std::max(0.f, exHW - ow);
@@ -1234,13 +1341,21 @@ namespace {
             float R = obj->getObjectRadius();
             if (R > 0.f) {
                 CCPoint center = obj->getRealPosition();
+                // Волна: круглый блок для неё летален целиком — красим красным.
+                bool waveSolid = (kind == ObjKind::Solid && st.isWave);
+                ccColor4B effFill = waveSolid
+                    ? ccColor4B{ pal.lethal.r, pal.lethal.g, pal.lethal.b, fillCol.a }
+                    : fillCol;
+                ccColor4B effOut = waveSolid
+                    ? ccColor4B{ pal.lethal.r, pal.lethal.g, pal.lethal.b, outCol.a }
+                    : outCol;
                 if (fixRadius) {
                     float zoneR = R + exHW;
                     if (doOut) {
-                        emitFilledCircle(outBuf, center, zoneR, outCol);
-                        emitFilledCircle(fillBuf, center, std::max(0.f, zoneR - ow), fillCol);
+                        emitFilledCircle(outBuf, center, zoneR, effOut);
+                        emitFilledCircle(fillBuf, center, std::max(0.f, zoneR - ow), effFill);
                     } else {
-                        emitFilledCircle(fillBuf, center, zoneR, fillCol);
+                        emitFilledCircle(fillBuf, center, zoneR, effFill);
                     }
                     e.shape = HotShape::Disk;
                     e.center = center;
@@ -1260,29 +1375,29 @@ namespace {
                 if (doOut) {
                     for (int sx = -1; sx <= 1; sx += 2) {
                         for (int sy = -1; sy <= 1; sy += 2) {
-                            emitFilledCircle(outBuf, ccp(center.x + sx * exHW, center.y + sy * exHH), R, outCol);
+                            emitFilledCircle(outBuf, ccp(center.x + sx * exHW, center.y + sy * exHH), R, effOut);
                         }
                     }
                     pushQuad(outBuf,
                         center.x - exHW, center.y - exHH,
-                        center.x + exHW, center.y + exHH, outCol);
+                        center.x + exHW, center.y + exHH, effOut);
                     for (int sx = -1; sx <= 1; sx += 2) {
                         for (int sy = -1; sy <= 1; sy += 2) {
-                            emitFilledCircle(fillBuf, ccp(center.x + sx * exHW, center.y + sy * exHH), fillR, fillCol);
+                            emitFilledCircle(fillBuf, ccp(center.x + sx * exHW, center.y + sy * exHH), fillR, effFill);
                         }
                     }
                     pushQuad(fillBuf,
                         center.x - (exHW - ow), center.y - (exHH - ow),
-                        center.x + (exHW - ow), center.y + (exHH - ow), fillCol);
+                        center.x + (exHW - ow), center.y + (exHH - ow), effFill);
                 } else {
                     for (int sx = -1; sx <= 1; sx += 2) {
                         for (int sy = -1; sy <= 1; sy += 2) {
-                            emitFilledCircle(fillBuf, ccp(center.x + sx * exHW, center.y + sy * exHH), R, fillCol);
+                            emitFilledCircle(fillBuf, ccp(center.x + sx * exHW, center.y + sy * exHH), R, effFill);
                         }
                     }
                     pushQuad(fillBuf,
                         center.x - exHW, center.y - exHH,
-                        center.x + exHW, center.y + exHH, fillCol);
+                        center.x + exHW, center.y + exHH, effFill);
                 }
                 return;
             }
@@ -1359,6 +1474,33 @@ namespace {
                 // Повёрнутые блоки / интерактив: OBB + бокс игрока (краш
                 // блока — по внутреннему боксу; GD для повёрнутых объектов
                 // проверяет OBB, поэтому основание — OBB объекта).
+                if (kind == ObjKind::Solid) {
+                    // Полосная окраска: грань с нормалью ВВЕРХ (n.y > 0.5) —
+                    // проходимая (синяя), остальные — "врезание" (красные).
+                    // Поворот блока меняет нормали граней, и какая грань
+                    // красная/синяя пересчитывается автоматически (кэш
+                    // сбрасывается по отпечатку поворота). Волна: весь блок
+                    // летален — все грани красные.
+                    CCPoint solidHull[64];
+                    int nSolidHull = 0;
+                    {
+                        std::vector<ColorVert> tmp;
+                        emitBoxMinkowski(tmp, obbCorners, 4, exHW, exHH, fillCol, solidHull, &nSolidHull);
+                    }
+                    if (nSolidHull >= 3) {
+                        float bandW = doOut ? ow : std::min(3.f, std::min(exHW, exHH) * 0.6f);
+                        bool wave = st.isWave;
+                        emitSideBands(fillBuf, solidHull, nSolidHull, ccp(0.f, 1.f), bandW,
+                            wave ? pal.lethal : pal.walk, pal.lethal);
+                        ccColor4B fillC = wave
+                            ? ccColor4B{ pal.lethal.r, pal.lethal.g, pal.lethal.b, fillCol.a }
+                            : fillCol;
+                        pushConvexFan(fillBuf, solidHull, nSolidHull, fillC);
+                    }
+                    captureHotRecordPoly(e, solidHull, nSolidHull);
+                    return;
+                }
+
                 CCPoint solidHull[64];
                 int nSolidHull = 0;
                 float fillHW = std::max(0.f, exHW - ow);
@@ -1390,6 +1532,36 @@ namespace {
             //    rect, которым GD коллидирует (включая swap w/h для
             //    поворотов на 90°/270° через m_isRotationAligned).
             CCRect rect = obj->getObjectRect();
+
+            // Блок (осевой): полосная окраска сторон. Верхняя грань — по
+            // ней можно идти/приземлиться (синяя), борта и низ — в них
+            // врезаешься (красные). Для волны все грани летальны, и блок
+            // целиком красный. Полосы добавляются ПЕРЕД заливкой: стенсил-
+            // дедуп не даст заливке перекрасить их, а дубли блоков друг на
+            // друге и пересекающиеся зоны дадут ровный цвет без пересвета.
+            if (kind == ObjKind::Solid) {
+                float x0 = rect.getMinX() - exHW;
+                float x1 = rect.getMaxX() + exHW;
+                float y0 = rect.getMinY() - exHH;
+                float y1 = rect.getMaxY() + exHH;
+                bool wave = st.isWave;
+                float bandW = doOut ? ow : std::min(3.f, std::min(exHW, exHH) * 0.6f);
+                ccColor4B walkC = wave ? pal.lethal : pal.walk;
+                pushQuad(fillBuf, x0, y1 - bandW, x1, y1, walkC);                      // верх — идти
+                pushQuad(fillBuf, x0, y0, x1, y0 + bandW, pal.lethal);                 // низ
+                pushQuad(fillBuf, x0, y0 + bandW, x0 + bandW, y1 - bandW, pal.lethal); // левый борт
+                pushQuad(fillBuf, x1 - bandW, y0 + bandW, x1, y1 - bandW, pal.lethal); // правый борт
+                ccColor4B fillC = wave
+                    ? ccColor4B{ pal.lethal.r, pal.lethal.g, pal.lethal.b, fillCol.a }
+                    : fillCol;
+                pushQuad(fillBuf, x0, y0, x1, y1, fillC);
+                CCPoint zoneQuad[4] = {
+                    ccp(x0, y0), ccp(x1, y0), ccp(x1, y1), ccp(x0, y1)
+                };
+                captureHotRecordPoly(e, zoneQuad, 4);
+                return;
+            }
+
             float fillHW = std::max(0.f, exHW - ow);
             float fillHH = std::max(0.f, exHH - ow);
             CCPoint zoneQuad[4] = {
@@ -1460,8 +1632,7 @@ namespace {
             bool fixRadius,
             CCPoint dot,
             bool dotDead,
-            ccColor4B fillCol,
-            ccColor4B outCol
+            ZonePalette const& pal
         ) {
             float exHW = st.hazardHW;
             float exHH = st.hazardHH;
@@ -1474,6 +1645,10 @@ namespace {
                 exHW = st.interHW;
                 exHH = st.interHH;
             }
+            // Режим волны влияет на ЦВЕТ блока (красный) и на окраску граней,
+            // поэтому входит в отпечаток: переключение режима порталом
+            // моментально перекрашивает зоны (кэш пересобирается).
+            bool wave = st.isWave;
 
             // Повёрнутые опасности: зона зависит от текущего OBB игрока —
             // кэш не применим, считаем напрямую.
@@ -1488,6 +1663,7 @@ namespace {
                     sameFp(e.sx, obj->getScaleX()) && sameFp(e.sy, obj->getScaleY()) &&
                     e.fx == obj->isFlipX() && e.fy == obj->isFlipY() &&
                     e.disabled == obj->m_isGroupDisabled && e.fixRadius == fixRadius &&
+                    e.wave == wave &&
                     e.cfgVer == static_cast<uint32_t>(m_cfg.version) &&
                     std::abs(e.exHW - exHW) < 0.01f && std::abs(e.exHH - exHH) < 0.01f;
                 if (!hit) {
@@ -1500,12 +1676,13 @@ namespace {
                     e.fy = obj->isFlipY();
                     e.disabled = obj->m_isGroupDisabled;
                     e.fixRadius = fixRadius;
+                    e.wave = wave;
                     e.exHW = exHW;
                     e.exHH = exHH;
                     e.kind = static_cast<int>(kind);
                     e.layer = static_cast<int>(layer);
                     e.cfgVer = static_cast<uint32_t>(m_cfg.version);
-                    computeObjectZone(obj, kind, layer, st, player, fixRadius, fillCol, outCol, e);
+                    computeObjectZone(obj, kind, layer, st, player, fixRadius, pal, e);
                 }
                 e.lastFrame = m_frameNo;
                 copyCachedZone(e, obj, kind, layer, dot);
@@ -1514,7 +1691,7 @@ namespace {
 
             resetEntry(m_scratch);
             m_scratch.lastFrame = m_frameNo;
-            computeObjectZone(obj, kind, layer, st, player, fixRadius, fillCol, outCol, m_scratch);
+            computeObjectZone(obj, kind, layer, st, player, fixRadius, pal, m_scratch);
             copyCachedZone(m_scratch, obj, kind, layer, dot);
         }
 
@@ -1546,14 +1723,25 @@ namespace {
             }
             outBuf.insert(outBuf.end(), e.outline.begin(), e.outline.end());
 
-            // Подсветка "горячей" зоны по сохранённой форме.
+            // Подсветка "горячей" зоны по сохранённой форме. ГИСТЕРЕЗИС:
+            // подсветка включается с допуском 1.5 юнита наружу, чтобы на
+            // самой границе зоны (где точка дрожит из-за физики GD) она
+            // не мигала попеременно кадр через кадр. В CSV-лог попадает
+            // только ТОЧНОЕ попадание в зону — гистерезис на точность
+            // лога не влияет. Самих тестов на кадр — несколько сотен по
+            // 4-20 рёбрам, это микросекунды; мигание и лагов нет.
             if (!m_cfg.hotZoneHighlight) return;
+            constexpr float kHotSlack = 1.5f;
             switch (e.shape) {
                 case HotShape::None:
                     break;
                 case HotShape::Poly: {
-                    if (e.nPoly < 3 || !pointInConvexPolygon(dot, e.poly, e.nPoly)) break;
-                    noteDeathLog(layer, kind, obj, minEdgeDistance(dot, e.poly, e.nPoly));
+                    if (e.nPoly < 3) break;
+                    bool exact = pointInConvexPolygon(dot, e.poly, e.nPoly);
+                    if (!exact && !pointInConvexPolygon(dot, e.poly, e.nPoly, kHotSlack)) break;
+                    if (exact) {
+                        noteDeathLog(layer, kind, obj, minEdgeDistance(dot, e.poly, e.nPoly));
+                    }
                     for (int i = 1; i + 1 < e.nPoly; i++) {
                         pushTriangle(m_hotVerts, e.poly[0], e.poly[i], e.poly[i + 1],
                                      ccColor4B{ 255, 255, 255, 255 });
@@ -1562,26 +1750,50 @@ namespace {
                 }
                 case HotShape::Disk: {
                     float d = ccpDistance(dot, e.center);
-                    if (d > e.radius) break;
-                    noteDeathLog(layer, kind, obj, e.radius - d);
+                    bool exact = d <= e.radius;
+                    if (d > e.radius + kHotSlack) break;
+                    if (exact) {
+                        noteDeathLog(layer, kind, obj, e.radius - d);
+                    }
                     emitFilledCircle(m_hotVerts, e.center, e.radius,
                                      ccColor4B{ 255, 255, 255, 255 });
                     break;
                 }
                 case HotShape::Legacy: {
-                    bool in = (dot.x >= e.center.x - e.legHW && dot.x <= e.center.x + e.legHW &&
-                               dot.y >= e.center.y - e.legHH && dot.y <= e.center.y + e.legHH);
+                    bool exact = (dot.x >= e.center.x - e.legHW && dot.x <= e.center.x + e.legHW &&
+                                  dot.y >= e.center.y - e.legHH && dot.y <= e.center.y + e.legHH);
+                    bool in = exact;
                     float best = 1e9f;
                     for (int sx = -1; sx <= 1; sx += 2) {
                         for (int sy = -1; sy <= 1; sy += 2) {
                             float dd = ccpDistance(dot, ccp(e.center.x + sx * e.legHW,
                                                             e.center.y + sy * e.legHH));
-                            if (dd <= e.radius) in = true;
+                            if (dd <= e.radius) { in = true; exact = true; }
                             best = std::min(best, e.radius - dd);
                         }
                     }
+                    if (!exact) {
+                        // допуск по всем элементам объединения
+                        if (!(dot.x >= e.center.x - e.legHW - kHotSlack &&
+                              dot.x <= e.center.x + e.legHW + kHotSlack &&
+                              dot.y >= e.center.y - e.legHH - kHotSlack &&
+                              dot.y <= e.center.y + e.legHH + kHotSlack)) {
+                            in = false;
+                            for (int sx = -1; sx <= 1; sx += 2) {
+                                for (int sy = -1; sy <= 1; sy += 2) {
+                                    float dd = ccpDistance(dot, ccp(e.center.x + sx * e.legHW,
+                                                                    e.center.y + sy * e.legHH));
+                                    if (dd <= e.radius + kHotSlack) in = true;
+                                }
+                            }
+                        } else {
+                            in = true;
+                        }
+                    }
                     if (!in) break;
-                    noteDeathLog(layer, kind, obj, std::max(0.f, best));
+                    if (exact) {
+                        noteDeathLog(layer, kind, obj, std::max(0.f, best));
+                    }
                     for (int sx = -1; sx <= 1; sx += 2) {
                         for (int sy = -1; sy <= 1; sy += 2) {
                             emitFilledCircle(m_hotVerts,
@@ -1778,6 +1990,8 @@ namespace {
 
             GLubyte fillA = static_cast<GLubyte>(m_cfg.zoneOpacity);
             GLubyte outA  = static_cast<GLubyte>(m_cfg.outlineOpacity);
+            // Полосы граней блоков: не тусклее заливки (иначе их не видно).
+            GLubyte bandA = std::max(fillA, outA);
 
             auto makeCol = [](ccColor3B c, GLubyte a) -> ccColor4B {
                 return { c.r, c.g, c.b, a };
@@ -1804,6 +2018,23 @@ namespace {
             ccColor4B hazOut2  = brighten(m_cfg.p2HazardColor, outA);
             ccColor4B solFill2 = makeCol(m_cfg.p2SolidColor, fillA);
             ccColor4B solOut2  = brighten(m_cfg.p2SolidColor, outA);
+
+            // Грани блоков: летальная ("врезание") — цвет опасности (красная),
+            // проходимая ("можно идти") — цвет блока (синяя).
+            ZonePalette hazPal1 { hazFill1, hazOut1, hazFill1, hazOut1 };
+            ZonePalette solPal1 {
+                solFill1, solOut1,
+                makeCol(m_cfg.hazardColor, bandA),
+                brighten(m_cfg.solidColor, bandA)
+            };
+            ZonePalette orbPal { orbFill, orbOut, orbFill, orbOut };
+            ZonePalette intPal { intFill, intOut, intFill, intOut };
+            ZonePalette hazPal2 { hazFill2, hazOut2, hazFill2, hazOut2 };
+            ZonePalette solPal2 {
+                solFill2, solOut2,
+                makeCol(m_cfg.p2HazardColor, bandA),
+                brighten(m_cfg.p2SolidColor, bandA)
+            };
 
             constexpr float kBroadPad = 260.f;
             float broadMinX = minX - kBroadPad;
@@ -1874,13 +2105,13 @@ namespace {
                             emitCached(
                                 obj, kind, LayerHazardP1,
                                 m_p1State, m_gameLayer->m_player1, fixRadius,
-                                dot1, dead1, hazFill1, hazOut1
+                                dot1, dead1, hazPal1
                             );
                             if (asymHazard) {
                                 emitCached(
                                     obj, kind, LayerHazardP2,
                                     m_p2State, m_gameLayer->m_player2, fixRadius,
-                                    dot2, dead2, hazFill2, hazOut2
+                                    dot2, dead2, hazPal2
                                 );
                             }
                             break;
@@ -1890,13 +2121,13 @@ namespace {
                             emitCached(
                                 obj, kind, LayerSolidP1,
                                 m_p1State, m_gameLayer->m_player1, fixRadius,
-                                dot1, dead1, solFill1, solOut1
+                                dot1, dead1, solPal1
                             );
                             if (asymSolid) {
                                 emitCached(
                                     obj, kind, LayerSolidP2,
                                     m_p2State, m_gameLayer->m_player2, fixRadius,
-                                    dot2, dead2, solFill2, solOut2
+                                    dot2, dead2, solPal2
                                 );
                             }
                             break;
@@ -1905,7 +2136,7 @@ namespace {
                             emitCached(
                                 obj, kind, LayerOrb,
                                 mergedInter, m_gameLayer->m_player1, fixRadius,
-                                dot1, dead1, orbFill, orbOut
+                                dot1, dead1, orbPal
                             );
                             break;
 
@@ -1913,7 +2144,7 @@ namespace {
                             emitCached(
                                 obj, kind, LayerInteractive,
                                 mergedInter, m_gameLayer->m_player1, fixRadius,
-                                dot1, dead1, intFill, intOut
+                                dot1, dead1, intPal
                             );
                             break;
 
@@ -1921,7 +2152,7 @@ namespace {
                             emitCached(
                                 obj, kind, LayerInteractive,
                                 mergedInter, m_gameLayer->m_player1, fixRadius,
-                                dot1, dead1, intFill, intOut
+                                dot1, dead1, intPal
                             );
                             break;
 
@@ -2002,18 +2233,21 @@ namespace {
                     glEnable(GL_STENCIL_TEST);
                     glStencilMask(0xFF);
                     glClearStencil(0);
-                    glClear(GL_STENCIL_BUFFER_BIT);
 
                     for (int i = 0; i < LayerCount; i++) {
                         if (m_fillVerts[i].empty() && m_outlineVerts[i].empty()) continue;
-                        GLint refVal = i + 1;
 
-                        // Стенсил-трюк: заливка пишет ref-значение, обводка
-                        // рисуется только там, где стенсил ещё не занят —
-                        // из расширенной формы обводки виден ровно тонкий
-                        // контур-кольцо между границей зоны и заливкой.
-                        glStencilFunc(GL_NOTEQUAL, refVal, 0xFF);
-                        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+                        // Слияние зон (дубли блоков друг на друге, пересе-
+                        // кающиеся зоны): каждый пиксель внутри одного слоя
+                        // красится РОВНО ОДИН РАЗ. Стенсил сбрасывается на
+                        // каждый слой; заливка/полосы пишут INCR, повторное
+                        // рисование того же пикселя отсекается (stencil
+                        // == 1). Полосы добавлены в буфер раньше заливки,
+                        // поэтому заливка на их место уже не попадает —
+                        // пересечения дают ровный цвет без пересвета.
+                        glClear(GL_STENCIL_BUFFER_BIT);
+                        glStencilFunc(GL_NOTEQUAL, 1, 0xFF);
+                        glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
                         drawBuffer(m_fillVerts[i]);
                         drawBuffer(m_outlineVerts[i]);
                     }
@@ -2032,13 +2266,19 @@ namespace {
                 }
             }
 
-            // "Горячая" зона (точка игрока внутри зоны смерти): белая
-            // пульсация поверх всего. При смерти это момент гибели; если
+            // "Горячая" зона (точка игрока внутри зоны смерти): деликатная
+            // пульсация поверх всего. ДЕФОЛТ — максимум 10% яркости
+            // (настройка "hot-opacity" в mod.json, диапазон 0..0.25, если
+            // её нет — берётся 0.10). При смерти это момент гибели; если
             // пульсация видна при ЖИВОМ игроке — мод нашёл расхождение
-            // с реальной механикой GD (полезный диагностический сигнал).
+            // с реальной механикой GD (диагностический сигнал).
             if (!m_hotVerts.empty()) {
+                float hotMax = static_cast<float>(
+                    getSettingSafe<double>("hot-opacity", 0.10)
+                );
+                hotMax = std::clamp(hotMax, 0.f, 0.25f);
                 float pulse = 0.5f + 0.5f * std::sin(m_hotClock * 9.f);
-                GLubyte a = static_cast<GLubyte>(120.f + 135.f * pulse);
+                GLubyte a = static_cast<GLubyte>(255.f * hotMax * (0.35f + 0.65f * pulse));
                 for (auto& v : m_hotVerts) v.a = a;
                 drawBuffer(m_hotVerts);
             }

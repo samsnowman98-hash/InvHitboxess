@@ -13,52 +13,47 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace geode::prelude;
 
 namespace {
 
-    // ============================================================
-    // CONSTANTS
-    // ============================================================
+    constexpr float kPi = 3.14159265358979323846f;
+    constexpr float kMaxCoordinate = 10000000.f;
+    constexpr float kMaxObjectSize = 100000.f;
+    constexpr float kTeleportDistance = 160.f;
 
-    constexpr float PI = 3.14159265358979323846f;
+    constexpr int kCircleSegments = 24;
 
-    constexpr std::size_t MAX_TRAIL_POINTS = 4096;
-    constexpr std::size_t MAX_EDITOR_TRAIL_POINTS = 12000;
+    constexpr std::size_t kMaxTrailPoints = 4096;
+    constexpr std::size_t kMaxEditorTrailPoints = 12000;
+    constexpr std::size_t kMaxTrailSegments = 3000;
+    constexpr std::size_t kMaxVisibleObjects = 2500;
+    constexpr std::size_t kMaxDrawCommands = 8000;
 
-    constexpr std::size_t MAX_VISIBLE_OBJECTS = 2500;
-    constexpr std::size_t MAX_DRAW_COMMANDS = 8000;
+    using Polygon = std::vector<CCPoint>;
 
-    constexpr int CIRCLE_SEGMENTS = 24;
-
-    constexpr float MAX_COORDINATE = 10000000.f;
-    constexpr float MAX_OBJECT_SIZE = 100000.f;
-
-    // ============================================================
-    // SAFE UTILITIES
-    // ============================================================
-
-    bool finiteFloat(float value) {
+    bool finiteValue(float value) {
         return std::isfinite(value);
     }
 
     bool validPoint(CCPoint const& point) {
-        return finiteFloat(point.x) &&
-               finiteFloat(point.y) &&
-               std::abs(point.x) < MAX_COORDINATE &&
-               std::abs(point.y) < MAX_COORDINATE;
+        return finiteValue(point.x) &&
+               finiteValue(point.y) &&
+               std::abs(point.x) < kMaxCoordinate &&
+               std::abs(point.y) < kMaxCoordinate;
     }
 
     bool validRect(CCRect const& rect) {
         return validPoint(rect.origin) &&
-               finiteFloat(rect.size.width) &&
-               finiteFloat(rect.size.height) &&
+               finiteValue(rect.size.width) &&
+               finiteValue(rect.size.height) &&
                rect.size.width > 0.001f &&
                rect.size.height > 0.001f &&
-               rect.size.width < MAX_OBJECT_SIZE &&
-               rect.size.height < MAX_OBJECT_SIZE;
+               rect.size.width < kMaxObjectSize &&
+               rect.size.height < kMaxObjectSize;
     }
 
     float safeFloat(
@@ -67,7 +62,7 @@ namespace {
         float minimum,
         float maximum
     ) {
-        if (!finiteFloat(value)) {
+        if (!finiteValue(value)) {
             return fallback;
         }
 
@@ -91,7 +86,7 @@ namespace {
         return std::sqrt(distanceSquared(a, b));
     }
 
-    float cross(
+    float crossProduct(
         CCPoint const& origin,
         CCPoint const& a,
         CCPoint const& b
@@ -109,9 +104,7 @@ namespace {
             return fallback;
         }
 
-        auto setting = mod->getSetting(key);
-
-        if (!setting) {
+        if (!mod->getSetting(key)) {
             return fallback;
         }
 
@@ -124,7 +117,7 @@ namespace {
         float minimum,
         float maximum
     ) {
-        auto value = readSetting<double>(
+        double value = readSetting<double>(
             key,
             static_cast<double>(fallback)
         );
@@ -153,6 +146,23 @@ namespace {
         );
     }
 
+    template <typename PathType>
+    std::filesystem::path convertSavePath(
+        PathType const& path
+    ) {
+        if constexpr (requires { path.native(); }) {
+            return std::filesystem::path(path.native());
+        }
+        else if constexpr (requires { path.string(); }) {
+            return std::filesystem::path(
+                std::string(path.string())
+            );
+        }
+        else {
+            return std::filesystem::path(path);
+        }
+    }
+
     ccColor4F makeColor(
         ccColor3B color,
         float alpha
@@ -165,7 +175,7 @@ namespace {
         };
     }
 
-    ccColor3B brighten(ccColor3B color) {
+    ccColor3B brightenColor(ccColor3B color) {
         return {
             static_cast<GLubyte>(
                 std::min(255, static_cast<int>(color.r) + 55)
@@ -191,10 +201,6 @@ namespace {
             : ccColor3B{255, 255, 255};
     }
 
-    // ============================================================
-    // CONFIGURATION
-    // ============================================================
-
     struct Config {
         bool enabled = true;
         bool pauseButton = true;
@@ -203,7 +209,6 @@ namespace {
         bool hidePlayer = true;
 
         int zoneOpacity = 95;
-
         bool zoneOutline = true;
         float outlineWidth = 0.8f;
         int outlineOpacity = 200;
@@ -225,14 +230,12 @@ namespace {
 
         bool hotZoneHighlight = true;
         float hotOpacity = 0.10f;
-
         bool proximityHeat = false;
         bool showInnerBox = false;
         bool deathLog = false;
 
         ccColor3B hazardColor = {255, 40, 40};
         ccColor3B solidColor = {45, 115, 255};
-
         ccColor3B interactiveColor = {50, 235, 85};
         ccColor3B orbColor = {15, 145, 55};
 
@@ -243,33 +246,14 @@ namespace {
         ccColor3B p2SolidColor = {255, 146, 24};
 
         void reload() {
-            enabled = readSetting<bool>(
-                "enabled", true
-            );
+            enabled = readSetting<bool>("enabled", true);
+            pauseButton = readSetting<bool>("pause-button", true);
+            onlyPractice = readSetting<bool>("only-practice", false);
+            showOnDeath = readSetting<bool>("show-on-death", false);
+            hidePlayer = readSetting<bool>("hide-player", true);
 
-            pauseButton = readSetting<bool>(
-                "pause-button", true
-            );
-
-            onlyPractice = readSetting<bool>(
-                "only-practice", false
-            );
-
-            showOnDeath = readSetting<bool>(
-                "show-on-death", false
-            );
-
-            hidePlayer = readSetting<bool>(
-                "hide-player", true
-            );
-
-            zoneOpacity = readOpacity(
-                "zone-opacity", 95
-            );
-
-            zoneOutline = readSetting<bool>(
-                "zone-outline", true
-            );
+            zoneOpacity = readOpacity("zone-opacity", 95);
+            zoneOutline = readSetting<bool>("zone-outline", true);
 
             outlineWidth = readFloat(
                 "outline-width", 0.8f, 0.f, 10.f
@@ -287,9 +271,7 @@ namespace {
                 "pinpoint-ratio", 0.30f, 0.01f, 1.f
             );
 
-            showTrail = readSetting<bool>(
-                "show-trail", true
-            );
+            showTrail = readSetting<bool>("show-trail", true);
 
             trailLength = readFloat(
                 "trail-length", 0.65f, 0.f, 30.f
@@ -373,17 +355,13 @@ namespace {
         }
     };
 
-    // ============================================================
-    // OBJECT HELPERS
-    // ============================================================
-
     template <typename T>
     bool isPassable(T* object) {
-        if (!object) return false;
+        if (!object) {
+            return false;
+        }
 
-        if constexpr (requires {
-            object->m_isPassable;
-        }) {
+        if constexpr (requires { object->m_isPassable; }) {
             return object->m_isPassable;
         }
 
@@ -392,11 +370,11 @@ namespace {
 
     template <typename T>
     bool isNoTouch(T* object) {
-        if (!object) return false;
+        if (!object) {
+            return false;
+        }
 
-        if constexpr (requires {
-            object->m_isNoTouch;
-        }) {
+        if constexpr (requires { object->m_isNoTouch; }) {
             return object->m_isNoTouch;
         }
 
@@ -405,11 +383,11 @@ namespace {
 
     template <typename T>
     bool isSlopeHazard(T* object) {
-        if (!object) return false;
+        if (!object) {
+            return false;
+        }
 
-        if constexpr (requires {
-            object->m_slopeIsHazard;
-        }) {
+        if constexpr (requires { object->m_slopeIsHazard; }) {
             return object->m_slopeIsHazard;
         }
 
@@ -418,11 +396,11 @@ namespace {
 
     template <typename T>
     bool useOuterBox(T* object) {
-        if (!object) return false;
+        if (!object) {
+            return false;
+        }
 
-        if constexpr (requires {
-            object->m_shouldUseOuterOb;
-        }) {
+        if constexpr (requires { object->m_shouldUseOuterOb; }) {
             return object->m_shouldUseOuterOb;
         }
 
@@ -431,7 +409,9 @@ namespace {
 
     template <typename T>
     bool fixRadiusCollision(T* layer) {
-        if (!layer) return true;
+        if (!layer) {
+            return true;
+        }
 
         if constexpr (requires {
             layer->m_levelSettings->m_fixRadiusCollision;
@@ -445,6 +425,19 @@ namespace {
         return true;
     }
 
+    template <typename T>
+    bool touchTriggered(T* object) {
+        if (!object) {
+            return false;
+        }
+
+        if constexpr (requires { object->m_isTouchTriggered; }) {
+            return object->m_isTouchTriggered;
+        }
+
+        return false;
+    }
+
     bool isSpeedPortal(int id) {
         switch (id) {
             case 200:
@@ -452,6 +445,20 @@ namespace {
             case 202:
             case 203:
             case 1334:
+                return true;
+
+            default:
+                return false;
+        }
+    }
+
+    bool isSpecialModifier(int id) {
+        switch (id) {
+            case 1755:
+            case 1813:
+            case 1829:
+            case 1859:
+            case 2866:
                 return true;
 
             default:
@@ -494,8 +501,7 @@ namespace {
 
         switch (type) {
             case 0:
-                if (!config.showSolids ||
-                    isPassable(object)) {
+                if (!config.showSolids || isPassable(object)) {
                     return ObjectKind::None;
                 }
 
@@ -510,8 +516,7 @@ namespace {
                     return ObjectKind::SlopeHazard;
                 }
 
-                if (!config.showSolids ||
-                    isPassable(object)) {
+                if (!config.showSolids || isPassable(object)) {
                     return ObjectKind::None;
                 }
 
@@ -563,23 +568,52 @@ namespace {
                     : ObjectKind::None;
 
             case 20:
-            case 40:
-                if (editor && config.showInteractive) {
-                    return ObjectKind::EditorTrigger;
+            case 40: {
+                if (!editor || !config.showInteractive) {
+                    return ObjectKind::None;
                 }
 
-                return ObjectKind::None;
+                if (isSpecialModifier(id)) {
+                    return ObjectKind::Interactive;
+                }
+
+                if (auto* effect =
+                    typeinfo_cast<EffectGameObject*>(object)) {
+                    if (touchTriggered(effect)) {
+                        return ObjectKind::Interactive;
+                    }
+                }
+
+                return ObjectKind::EditorTrigger;
+            }
 
             default:
                 return ObjectKind::None;
         }
     }
 
-    // ============================================================
-    // GEOMETRY
-    // ============================================================
+    struct CircleTable {
+        std::array<CCPoint, kCircleSegments> points{};
 
-    using Polygon = std::vector<CCPoint>;
+        CircleTable() {
+            for (int i = 0; i < kCircleSegments; ++i) {
+                float angle =
+                    static_cast<float>(i) *
+                    2.f * kPi /
+                    static_cast<float>(kCircleSegments);
+
+                points[i] = ccp(
+                    std::cos(angle),
+                    std::sin(angle)
+                );
+            }
+        }
+    };
+
+    CircleTable const& getCircleTable() {
+        static CircleTable const table;
+        return table;
+    }
 
     Polygon rectanglePolygon(CCRect const& rect) {
         if (!validRect(rect)) {
@@ -588,7 +622,6 @@ namespace {
 
         float x0 = rect.origin.x;
         float y0 = rect.origin.y;
-
         float x1 = x0 + rect.size.width;
         float y1 = y0 + rect.size.height;
 
@@ -601,7 +634,7 @@ namespace {
     }
 
     Polygon convexHull(Polygon points) {
-        if (points.size() < 3) {
+        if (points.size() < 3 || points.size() > 256) {
             return {};
         }
 
@@ -615,11 +648,8 @@ namespace {
             points.begin(),
             points.end(),
             [](CCPoint const& a, CCPoint const& b) {
-                if (a.x == b.x) {
-                    return a.y < b.y;
-                }
-
-                return a.x < b.x;
+                return a.x < b.x ||
+                       (a.x == b.x && a.y < b.y);
             }
         );
 
@@ -647,7 +677,7 @@ namespace {
         for (auto const& point : points) {
             while (
                 lower.size() >= 2 &&
-                cross(
+                crossProduct(
                     lower[lower.size() - 2],
                     lower.back(),
                     point
@@ -659,14 +689,12 @@ namespace {
             lower.push_back(point);
         }
 
-        for (
-            auto it = points.rbegin();
-            it != points.rend();
-            ++it
-        ) {
+        for (auto it = points.rbegin();
+             it != points.rend();
+             ++it) {
             while (
                 upper.size() >= 2 &&
-                cross(
+                crossProduct(
                     upper[upper.size() - 2],
                     upper.back(),
                     *it
@@ -703,20 +731,19 @@ namespace {
         float halfWidth,
         float halfHeight
     ) {
-        if (base.size() < 3 || base.size() > 32) {
+        if (base.size() < 3 || base.size() > 64) {
             return {};
         }
 
-        if (!finiteFloat(halfWidth) ||
-            !finiteFloat(halfHeight)) {
+        if (!finiteValue(halfWidth) ||
+            !finiteValue(halfHeight)) {
             return {};
         }
 
-        halfWidth = std::max(0.f, halfWidth);
-        halfHeight = std::max(0.f, halfHeight);
+        halfWidth = std::clamp(halfWidth, 0.f, 500.f);
+        halfHeight = std::clamp(halfHeight, 0.f, 500.f);
 
         Polygon points;
-
         points.reserve(base.size() * 4);
 
         for (auto const& point : base) {
@@ -724,25 +751,25 @@ namespace {
                 return {};
             }
 
-            points.push_back(
-                ccp(point.x - halfWidth,
-                    point.y - halfHeight)
-            );
+            points.push_back(ccp(
+                point.x - halfWidth,
+                point.y - halfHeight
+            ));
 
-            points.push_back(
-                ccp(point.x + halfWidth,
-                    point.y - halfHeight)
-            );
+            points.push_back(ccp(
+                point.x + halfWidth,
+                point.y - halfHeight
+            ));
 
-            points.push_back(
-                ccp(point.x + halfWidth,
-                    point.y + halfHeight)
-            );
+            points.push_back(ccp(
+                point.x + halfWidth,
+                point.y + halfHeight
+            ));
 
-            points.push_back(
-                ccp(point.x - halfWidth,
-                    point.y + halfHeight)
-            );
+            points.push_back(ccp(
+                point.x - halfWidth,
+                point.y + halfHeight
+            ));
         }
 
         return convexHull(std::move(points));
@@ -753,27 +780,22 @@ namespace {
         float radius
     ) {
         if (!validPoint(center) ||
-            !finiteFloat(radius) ||
+            !finiteValue(radius) ||
             radius <= 0.001f ||
-            radius > MAX_OBJECT_SIZE) {
+            radius > kMaxObjectSize) {
             return {};
         }
 
+        auto const& table = getCircleTable();
+
         Polygon result;
-        result.reserve(CIRCLE_SEGMENTS);
+        result.reserve(kCircleSegments);
 
-        for (int i = 0; i < CIRCLE_SEGMENTS; ++i) {
-            float angle =
-                static_cast<float>(i) *
-                2.f * PI /
-                static_cast<float>(CIRCLE_SEGMENTS);
-
-            result.push_back(
-                ccp(
-                    center.x + std::cos(angle) * radius,
-                    center.y + std::sin(angle) * radius
-                )
-            );
+        for (auto const& point : table.points) {
+            result.push_back(ccp(
+                center.x + point.x * radius,
+                center.y + point.y * radius
+            ));
         }
 
         return result;
@@ -785,8 +807,8 @@ namespace {
         float rotationX,
         float rotationY
     ) {
-        float rx = rotationX * PI / 180.f;
-        float ry = rotationY * PI / 180.f;
+        float rx = rotationX * kPi / 180.f;
+        float ry = rotationY * kPi / 180.f;
 
         float dx = point.x - center.x;
         float dy = point.y - center.y;
@@ -802,6 +824,32 @@ namespace {
         );
     }
 
+    template <typename T>
+    Polygon extractOrientedBox(T* box) {
+        if (!box) {
+            return {};
+        }
+
+        if constexpr (requires { box->m_corners[0]; }) {
+            Polygon points;
+            points.reserve(4);
+
+            for (int i = 0; i < 4; ++i) {
+                CCPoint point = box->m_corners[i];
+
+                if (!validPoint(point)) {
+                    return {};
+                }
+
+                points.push_back(point);
+            }
+
+            return convexHull(std::move(points));
+        }
+
+        return {};
+    }
+
     Polygon getObjectPolygon(
         GameObject* object,
         CCRect const& rect
@@ -814,29 +862,10 @@ namespace {
             auto* box = object->getOrientedBox();
 
             if (box) {
-                Polygon points;
+                auto polygon = extractOrientedBox(box);
 
-                points.reserve(4);
-
-                for (int i = 0; i < 4; ++i) {
-                    auto point = box->m_corners[i];
-
-                    if (!validPoint(point)) {
-                        points.clear();
-                        break;
-                    }
-
-                    points.push_back(point);
-                }
-
-                if (points.size() == 4) {
-                    auto hull = convexHull(
-                        std::move(points)
-                    );
-
-                    if (hull.size() >= 3) {
-                        return hull;
-                    }
+                if (polygon.size() >= 3) {
+                    return polygon;
                 }
             }
         }
@@ -861,7 +890,7 @@ namespace {
         float rx = object->getRotationX();
         float ry = object->getRotationY();
 
-        if (!finiteFloat(rx) || !finiteFloat(ry)) {
+        if (!finiteValue(rx) || !finiteValue(ry)) {
             return {};
         }
 
@@ -882,14 +911,14 @@ namespace {
             }
         }
         else {
-            float normalized = std::fmod(rx, 360.f);
+            float angle = std::fmod(rx, 360.f);
 
-            if (normalized < 0.f) {
-                normalized += 360.f;
+            if (angle < 0.f) {
+                angle += 360.f;
             }
 
             int steps = static_cast<int>(
-                std::lround(normalized / 90.f)
+                std::lround(angle / 90.f)
             ) & 3;
 
             if (steps != 0) {
@@ -943,8 +972,7 @@ namespace {
         Polygon const& polygon,
         float tolerance = 0.f
     ) {
-        if (!validPoint(point) ||
-            polygon.size() < 3) {
+        if (!validPoint(point) || polygon.size() < 3) {
             return false;
         }
 
@@ -961,7 +989,7 @@ namespace {
                 continue;
             }
 
-            if (cross(a, b, point) <
+            if (crossProduct(a, b, point) <
                 -tolerance * length) {
                 return false;
             }
@@ -1013,10 +1041,6 @@ namespace {
         return best;
     }
 
-    // ============================================================
-    // CAMERA
-    // ============================================================
-
     struct ViewBounds {
         float left = 0.f;
         float right = 0.f;
@@ -1029,26 +1053,23 @@ namespace {
         ) const {
             float x0 = rect.origin.x;
             float y0 = rect.origin.y;
-
             float x1 = x0 + rect.size.width;
             float y1 = y0 + rect.size.height;
 
-            return
-                x1 + margin >= left &&
-                x0 - margin <= right &&
-                y1 + margin >= bottom &&
-                y0 - margin <= top;
+            return x1 + margin >= left &&
+                   x0 - margin <= right &&
+                   y1 + margin >= bottom &&
+                   y0 - margin <= top;
         }
 
         bool contains(
             CCPoint point,
             float margin = 0.f
         ) const {
-            return
-                point.x >= left - margin &&
-                point.x <= right + margin &&
-                point.y >= bottom - margin &&
-                point.y <= top + margin;
+            return point.x >= left - margin &&
+                   point.x <= right + margin &&
+                   point.y >= bottom - margin &&
+                   point.y <= top + margin;
         }
     };
 
@@ -1069,8 +1090,8 @@ namespace {
 
         auto size = director->getWinSize();
 
-        if (!finiteFloat(size.width) ||
-            !finiteFloat(size.height) ||
+        if (!finiteValue(size.width) ||
+            !finiteValue(size.height) ||
             size.width <= 0.f ||
             size.height <= 0.f) {
             return false;
@@ -1079,8 +1100,8 @@ namespace {
         float sx = objectLayer->getScaleX();
         float sy = objectLayer->getScaleY();
 
-        if (!finiteFloat(sx) ||
-            !finiteFloat(sy) ||
+        if (!finiteValue(sx) ||
+            !finiteValue(sy) ||
             std::abs(sx) < 0.0001f ||
             std::abs(sy) < 0.0001f) {
             return false;
@@ -1116,21 +1137,10 @@ namespace {
         result.top = corners[0].y;
 
         for (auto const& point : corners) {
-            result.left = std::min(
-                result.left, point.x
-            );
-
-            result.right = std::max(
-                result.right, point.x
-            );
-
-            result.bottom = std::min(
-                result.bottom, point.y
-            );
-
-            result.top = std::max(
-                result.top, point.y
-            );
+            result.left = std::min(result.left, point.x);
+            result.right = std::max(result.right, point.x);
+            result.bottom = std::min(result.bottom, point.y);
+            result.top = std::max(result.top, point.y);
         }
 
         result.left -= margin;
@@ -1140,10 +1150,6 @@ namespace {
 
         return true;
     }
-
-    // ============================================================
-    // PLAYER STATE
-    // ============================================================
 
     struct TrailSample {
         CCPoint position = ccp(0.f, 0.f);
@@ -1155,7 +1161,6 @@ namespace {
         bool initialized = false;
         bool valid = false;
         bool dead = false;
-
         bool wave = false;
         bool spider = false;
 
@@ -1163,7 +1168,6 @@ namespace {
 
         float outerHW = 15.f;
         float outerHH = 15.f;
-
         float innerHW = 4.5f;
         float innerHH = 4.5f;
 
@@ -1175,7 +1179,6 @@ namespace {
             initialized = false;
             valid = false;
             dead = false;
-
             wave = false;
             spider = false;
 
@@ -1183,13 +1186,25 @@ namespace {
 
             outerHW = 15.f;
             outerHH = 15.f;
-
             innerHW = 4.5f;
             innerHH = 4.5f;
 
             clock = 0.0;
 
             trail.clear();
+        }
+
+        void setEditorDefaults() {
+            initialized = false;
+            valid = false;
+            dead = false;
+            wave = false;
+            spider = false;
+
+            outerHW = 15.f;
+            outerHH = 15.f;
+            innerHW = 4.5f;
+            innerHH = 4.5f;
         }
 
         void update(
@@ -1203,13 +1218,13 @@ namespace {
                 return;
             }
 
-            bool previouslyDead = dead;
+            bool currentDead = player->m_isDead;
 
-            dead = player->m_isDead;
-
-            if (previouslyDead && !dead) {
+            if (dead && !currentDead) {
                 reset();
             }
+
+            dead = currentDead;
 
             if (dead && initialized) {
                 return;
@@ -1233,7 +1248,6 @@ namespace {
             }
 
             center = newCenter;
-
             valid = true;
 
             wave = player->m_isDart;
@@ -1259,21 +1273,12 @@ namespace {
             }
             else {
                 float factor =
-                    1.f - std::exp(
-                        -config.morphSpeed * dt
-                    );
+                    1.f - std::exp(-config.morphSpeed * dt);
 
-                factor = std::clamp(
-                    factor, 0.f, 1.f
-                );
+                factor = std::clamp(factor, 0.f, 1.f);
 
-                outerHW += (
-                    targetHW - outerHW
-                ) * factor;
-
-                outerHH += (
-                    targetHH - outerHH
-                ) * factor;
+                outerHW += (targetHW - outerHW) * factor;
+                outerHH += (targetHH - outerHH) * factor;
             }
 
             innerHW = outerHW * 0.30f;
@@ -1307,7 +1312,9 @@ namespace {
                 );
 
                 shouldAdd = d2 > 0.20f;
-                shouldBreak = d2 > 160.f * 160.f;
+
+                shouldBreak =
+                    d2 > kTeleportDistance * kTeleportDistance;
             }
 
             if (shouldAdd) {
@@ -1319,8 +1326,8 @@ namespace {
             }
 
             std::size_t maximum = editor
-                ? MAX_EDITOR_TRAIL_POINTS
-                : MAX_TRAIL_POINTS;
+                ? kMaxEditorTrailPoints
+                : kMaxTrailPoints;
 
             while (trail.size() > maximum) {
                 trail.pop_front();
@@ -1330,19 +1337,13 @@ namespace {
                 while (
                     !trail.empty() &&
                     clock - trail.front().time >
-                        static_cast<double>(
-                            config.trailLength
-                        )
+                        static_cast<double>(config.trailLength)
                 ) {
                     trail.pop_front();
                 }
             }
         }
     };
-
-    // ============================================================
-    // PLAYER VISIBILITY
-    // ============================================================
 
     struct VisibilityState {
         Ref<PlayerObject> player;
@@ -1358,6 +1359,7 @@ namespace {
             }
 
             hidden = false;
+            previousOpacity = 255;
             player = nullptr;
         }
 
@@ -1372,7 +1374,6 @@ namespace {
 
             if (player.data() != target) {
                 restore();
-
                 player = target;
             }
 
@@ -1390,27 +1391,19 @@ namespace {
         }
     };
 
-    // ============================================================
-    // DEATH LOG
-    // ============================================================
-
     struct DeathCandidate {
         bool found = false;
 
         int objectID = 0;
         int kind = 0;
 
-        float distance =
-            std::numeric_limits<float>::max();
+        float distance = std::numeric_limits<float>::max();
 
         void reset() {
             found = false;
-
             objectID = 0;
             kind = 0;
-
-            distance =
-                std::numeric_limits<float>::max();
+            distance = std::numeric_limits<float>::max();
         }
 
         void consider(
@@ -1418,20 +1411,15 @@ namespace {
             ObjectKind objectKind,
             float newDistance
         ) {
-            if (!finiteFloat(newDistance) ||
-                newDistance < 0.f) {
-                return;
-            }
-
-            if (newDistance >= distance) {
+            if (!finiteValue(newDistance) ||
+                newDistance < 0.f ||
+                newDistance >= distance) {
                 return;
             }
 
             found = true;
-
             objectID = id;
             kind = static_cast<int>(objectKind);
-
             distance = newDistance;
         }
 
@@ -1445,20 +1433,34 @@ namespace {
                 return;
             }
 
-            auto path = std::filesystem::path(
+            auto saveDir = convertSavePath(
                 mod->getSaveDir()
-            ) / "death_log.csv";
+            );
+
+            if (saveDir.empty()) {
+                log::warn("IH: Empty save directory");
+                return;
+            }
+
+            auto filePath = saveDir / "death_log.csv";
 
             std::ofstream file(
-                path,
-                std::ios::out | std::ios::app
+                filePath,
+                std::ios::out |
+                std::ios::app |
+                std::ios::binary
             );
 
             if (!file.is_open()) {
+                log::warn("IH: Cannot open death_log.csv");
                 return;
             }
 
             file.seekp(0, std::ios::end);
+
+            if (!file.good()) {
+                return;
+            }
 
             if (file.tellp() == std::streampos(0)) {
                 file
@@ -1476,10 +1478,6 @@ namespace {
                 << '\n';
         }
     };
-
-    // ============================================================
-    // OVERLAY
-    // ============================================================
 
     struct Overlay {
         Config config;
@@ -1499,23 +1497,18 @@ namespace {
         bool configLoaded = false;
         bool wasEditorPlaying = false;
         bool wasDual = false;
-
         bool previousDeath1 = false;
         bool previousDeath2 = false;
+        bool updating = false;
 
         float reloadTimer = 0.f;
-
         double elapsed = 0.0;
 
         std::size_t drawCommands = 0;
 
-        bool updating = false;
-
         void loadConfig() {
             config.reload();
-
             configLoaded = true;
-
             reloadTimer = 0.f;
         }
 
@@ -1547,7 +1540,6 @@ namespace {
 
             previousDeath1 = false;
             previousDeath2 = false;
-
             wasDual = false;
 
             clearDrawing();
@@ -1558,9 +1550,7 @@ namespace {
 
             if (zones) {
                 if (zones->getParent()) {
-                    zones->removeFromParentAndCleanup(
-                        true
-                    );
+                    zones->removeFromParentAndCleanup(true);
                 }
 
                 zones = nullptr;
@@ -1568,14 +1558,14 @@ namespace {
 
             if (foreground) {
                 if (foreground->getParent()) {
-                    foreground
-                        ->removeFromParentAndCleanup(
-                            true
-                        );
+                    foreground->removeFromParentAndCleanup(true);
                 }
 
                 foreground = nullptr;
             }
+
+            wasEditorPlaying = false;
+            configLoaded = false;
         }
 
         bool ensureNodes(CCNode* parent) {
@@ -1583,12 +1573,9 @@ namespace {
                 return false;
             }
 
-            if (zones &&
-                zones->getParent() != parent) {
+            if (zones && zones->getParent() != parent) {
                 if (zones->getParent()) {
-                    zones->removeFromParentAndCleanup(
-                        true
-                    );
+                    zones->removeFromParentAndCleanup(true);
                 }
 
                 zones = nullptr;
@@ -1597,10 +1584,7 @@ namespace {
             if (foreground &&
                 foreground->getParent() != parent) {
                 if (foreground->getParent()) {
-                    foreground
-                        ->removeFromParentAndCleanup(
-                            true
-                        );
+                    foreground->removeFromParentAndCleanup(true);
                 }
 
                 foreground = nullptr;
@@ -1614,7 +1598,6 @@ namespace {
                 }
 
                 node->setID("ih-zones"_spr);
-
                 parent->addChild(node, 99998);
 
                 zones = node;
@@ -1628,7 +1611,6 @@ namespace {
                 }
 
                 node->setID("ih-foreground"_spr);
-
                 parent->addChild(node, 99999);
 
                 foreground = node;
@@ -1638,7 +1620,7 @@ namespace {
         }
 
         bool canDraw() const {
-            return drawCommands < MAX_DRAW_COMMANDS;
+            return drawCommands < kMaxDrawCommands;
         }
 
         void drawPolygonSafe(
@@ -1656,8 +1638,7 @@ namespace {
             }
 
             float area = 0.f;
-
-            auto const origin = polygon.front();
+            CCPoint origin = polygon.front();
 
             for (std::size_t i = 0;
                  i < polygon.size();
@@ -1667,20 +1648,18 @@ namespace {
                 auto const& b =
                     polygon[(i + 1) % polygon.size()];
 
-                if (!validPoint(a) ||
-                    !validPoint(b)) {
+                if (!validPoint(a) || !validPoint(b)) {
                     return;
                 }
 
-                if (distanceSquared(a, b) <
-                    0.000001f) {
+                if (distanceSquared(a, b) < 0.000001f) {
                     return;
                 }
 
-                area += cross(origin, a, b);
+                area += crossProduct(origin, a, b);
             }
 
-            if (!finiteFloat(area) ||
+            if (!finiteValue(area) ||
                 std::abs(area) < 0.0001f) {
                 return;
             }
@@ -1701,9 +1680,7 @@ namespace {
 
             node->drawPolygon(
                 polygon.data(),
-                static_cast<unsigned int>(
-                    polygon.size()
-                ),
+                static_cast<unsigned int>(polygon.size()),
                 fill,
                 outlineWidth,
                 outline
@@ -1720,7 +1697,7 @@ namespace {
         ) {
             if (!node ||
                 !validPoint(point) ||
-                !finiteFloat(radius) ||
+                !finiteValue(radius) ||
                 radius <= 0.001f ||
                 radius > 10000.f) {
                 return;
@@ -1752,29 +1729,24 @@ namespace {
 
             float innerWidth = std::max(
                 0.20f,
-                config.dotSize *
-                    config.pinpointRatio
+                config.dotSize * config.pinpointRatio
             );
 
-            ccColor3B innerColor =
-                contrastColor(color);
+            auto innerColor = contrastColor(color);
 
             std::size_t drawnSegments = 0;
 
-            constexpr std::size_t MAX_SEGMENTS = 3000;
-
-            for (std::size_t i = state.trail.size() - 1;
-                 i > 0;
-                 --i) {
-                if (drawnSegments >= MAX_SEGMENTS) {
+            for (
+                std::size_t i = state.trail.size() - 1;
+                i > 0;
+                --i
+            ) {
+                if (drawnSegments >= kMaxTrailSegments) {
                     break;
                 }
 
-                auto const& first =
-                    state.trail[i - 1];
-
-                auto const& second =
-                    state.trail[i];
+                auto const& first = state.trail[i - 1];
+                auto const& second = state.trail[i];
 
                 if (second.breakBefore) {
                     continue;
@@ -1785,12 +1757,8 @@ namespace {
                     continue;
                 }
 
-                if (!view.contains(
-                        first.position, 180.f
-                    ) &&
-                    !view.contains(
-                        second.position, 180.f
-                    )) {
+                if (!view.contains(first.position, 180.f) &&
+                    !view.contains(second.position, 180.f)) {
                     continue;
                 }
 
@@ -1800,7 +1768,7 @@ namespace {
                 );
 
                 if (d2 < 0.0001f ||
-                    d2 > 160.f * 160.f) {
+                    d2 > kTeleportDistance * kTeleportDistance) {
                     continue;
                 }
 
@@ -1811,46 +1779,34 @@ namespace {
                         break;
                     }
 
-                    double age =
-                        state.clock - second.time;
+                    double age = state.clock - second.time;
 
                     factor = static_cast<float>(
                         1.0 - age /
-                        static_cast<double>(
-                            config.trailLength
-                        )
+                        static_cast<double>(config.trailLength)
                     );
 
-                    factor = std::clamp(
-                        factor, 0.f, 1.f
-                    );
+                    factor = std::clamp(factor, 0.f, 1.f);
 
                     if (factor <= 0.f) {
                         continue;
                     }
                 }
 
-                float widthFactor =
-                    0.35f + 0.65f * factor;
+                float widthFactor = 0.35f + 0.65f * factor;
 
                 foreground->drawSegment(
                     first.position,
                     second.position,
                     outerWidth * widthFactor,
-                    makeColor(
-                        color,
-                        0.55f * factor
-                    )
+                    makeColor(color, 0.55f * factor)
                 );
 
                 foreground->drawSegment(
                     first.position,
                     second.position,
                     innerWidth * widthFactor,
-                    makeColor(
-                        innerColor,
-                        0.92f * factor
-                    )
+                    makeColor(innerColor, 0.92f * factor)
                 );
 
                 ++drawnSegments;
@@ -1879,11 +1835,8 @@ namespace {
                 );
             }
 
-            float outerRadius =
-                config.dotSize * boost;
-
-            float haloRadius =
-                outerRadius + 0.35f * boost;
+            float outerRadius = config.dotSize * boost;
+            float haloRadius = outerRadius + 0.35f * boost;
 
             float innerRadius = std::max(
                 0.25f * boost,
@@ -1908,17 +1861,11 @@ namespace {
                 foreground.data(),
                 state.center,
                 innerRadius,
-                makeColor(
-                    contrastColor(color),
-                    1.f
-                )
+                makeColor(contrastColor(color), 1.f)
             );
 
-            if (!config.showInnerBox) {
-                return;
-            }
-
-            if (state.innerHW <= 0.1f ||
+            if (!config.showInnerBox ||
+                state.innerHW <= 0.1f ||
                 state.innerHH <= 0.1f) {
                 return;
             }
@@ -1938,9 +1885,7 @@ namespace {
 
             foreground->drawPolygon(
                 polygon.data(),
-                static_cast<unsigned int>(
-                    polygon.size()
-                ),
+                static_cast<unsigned int>(polygon.size()),
                 {0.f, 0.f, 0.f, 0.f},
                 0.35f * boost,
                 makeColor(color, 0.7f)
@@ -1992,11 +1937,10 @@ namespace {
 
             float radius = object->getObjectRadius();
 
-            if (finiteFloat(radius) &&
+            if (finiteValue(radius) &&
                 radius > 0.001f &&
-                radius < MAX_OBJECT_SIZE) {
-                CCPoint center =
-                    object->getRealPosition();
+                radius < kMaxObjectSize) {
+                CCPoint center = object->getRealPosition();
 
                 if (!validPoint(center)) {
                     return {};
@@ -2008,9 +1952,6 @@ namespace {
                         radius + hw
                     );
                 }
-
-                // Аппроксимация старого режима
-                // круговых коллизий.
 
                 auto circle = circlePolygon(
                     center,
@@ -2040,11 +1981,7 @@ namespace {
                 rect
             );
 
-            return expandPolygon(
-                base,
-                hw,
-                hh
-            );
+            return expandPolygon(base, hw, hh);
         }
 
         void renderZone(
@@ -2075,23 +2012,15 @@ namespace {
             }
 
             float alpha =
-                static_cast<float>(
-                    config.zoneOpacity
-                ) / 255.f;
+                static_cast<float>(config.zoneOpacity) / 255.f;
 
             float outlineAlpha =
-                static_cast<float>(
-                    config.outlineOpacity
-                ) / 255.f;
+                static_cast<float>(config.outlineOpacity) / 255.f;
 
-            if (config.proximityHeat &&
-                state.valid) {
+            if (config.proximityHeat && state.valid) {
                 CCPoint center = ccp(
-                    rect.origin.x +
-                        rect.size.width * 0.5f,
-
-                    rect.origin.y +
-                        rect.size.height * 0.5f
+                    rect.origin.x + rect.size.width * 0.5f,
+                    rect.origin.y + rect.size.height * 0.5f
                 );
 
                 float distance = distanceBetween(
@@ -2099,8 +2028,7 @@ namespace {
                     state.center
                 );
 
-                if (secondState &&
-                    secondState->valid) {
+                if (secondState && secondState->valid) {
                     distance = std::min(
                         distance,
                         distanceBetween(
@@ -2137,6 +2065,13 @@ namespace {
                     return;
                 }
 
+                if (!config.hotZoneHighlight &&
+                    !(config.deathLog &&
+                      checked.dead &&
+                      result)) {
+                    return;
+                }
+
                 bool inside = pointInsidePolygon(
                     checked.center,
                     polygon
@@ -2156,15 +2091,14 @@ namespace {
                     );
                 }
 
-                if (config.hotZoneHighlight) {
-                    if (inside ||
-                        pointInsidePolygon(
-                            checked.center,
-                            polygon,
-                            1.5f
-                        )) {
-                        hot = true;
-                    }
+                if (config.hotZoneHighlight &&
+                    (inside ||
+                     pointInsidePolygon(
+                         checked.center,
+                         polygon,
+                         1.5f
+                     ))) {
+                    hot = true;
                 }
             };
 
@@ -2185,7 +2119,7 @@ namespace {
                     makeColor(baseColor, alpha),
                     width,
                     makeColor(
-                        brighten(baseColor),
+                        brightenColor(baseColor),
                         outlineAlpha
                     )
                 );
@@ -2225,28 +2159,16 @@ namespace {
                 return;
             }
 
-            bool fixRadius =
-                fixRadiusCollision(layer);
+            bool fixRadius = fixRadiusCollision(layer);
 
             bool asymmetricOuter = dual && (
-                std::abs(
-                    p1.outerHW - p2.outerHW
-                ) > 0.25f ||
-
-                std::abs(
-                    p1.outerHH - p2.outerHH
-                ) > 0.25f
+                std::abs(p1.outerHW - p2.outerHW) > 0.25f ||
+                std::abs(p1.outerHH - p2.outerHH) > 0.25f
             );
 
             bool asymmetricInner = dual && (
-                std::abs(
-                    p1.innerHW - p2.innerHW
-                ) > 0.25f ||
-
-                std::abs(
-                    p1.innerHH - p2.innerHH
-                ) > 0.25f ||
-
+                std::abs(p1.innerHW - p2.innerHW) > 0.25f ||
+                std::abs(p1.innerHH - p2.innerHH) > 0.25f ||
                 p1.wave != p2.wave ||
                 p1.spider != p2.spider
             );
@@ -2262,12 +2184,9 @@ namespace {
             std::size_t visibleCount = 0;
 
             for (auto* object :
-                 CCArrayExt<GameObject*>(
-                     layer->m_objects
-                 )) {
+                 CCArrayExt<GameObject*>(layer->m_objects)) {
                 if (!canDraw() ||
-                    visibleCount >=
-                        MAX_VISIBLE_OBJECTS) {
+                    visibleCount >= kMaxVisibleObjects) {
                     break;
                 }
 
@@ -2286,20 +2205,16 @@ namespace {
                     continue;
                 }
 
-                if (!editMode &&
-                    object->m_isGroupDisabled) {
+                if (!editMode && object->m_isGroupDisabled) {
                     continue;
                 }
 
                 float x = object->getPositionX();
                 float y = object->getPositionY();
 
-                if (!finiteFloat(x) ||
-                    !finiteFloat(y)) {
+                if (!finiteValue(x) || !finiteValue(y)) {
                     continue;
                 }
-
-                // Быстрая предварительная фильтрация.
 
                 if (!view.contains(
                         ccp(x, y),
@@ -2377,8 +2292,7 @@ namespace {
                         bool asymmetric =
                             asymmetricInner ||
                             (
-                                kind ==
-                                    ObjectKind::SlopeSolid &&
+                                kind == ObjectKind::SlopeSolid &&
                                 asymmetricOuter
                             );
 
@@ -2436,8 +2350,7 @@ namespace {
 
                         if (dual &&
                             asymmetricOuter &&
-                            kind !=
-                                ObjectKind::EditorTrigger) {
+                            kind != ObjectKind::EditorTrigger) {
                             renderZone(
                                 object,
                                 kind,
@@ -2486,8 +2399,7 @@ namespace {
 
             UpdateGuard guard(updating);
 
-            if (!layer ||
-                !layer->m_objectLayer) {
+            if (!layer || !layer->m_objectLayer) {
                 clearDrawing();
                 restorePlayers();
                 return;
@@ -2501,32 +2413,25 @@ namespace {
             );
 
             elapsed += static_cast<double>(dt);
-
             reloadTimer += dt;
 
-            if (!configLoaded ||
-                reloadTimer >= 0.35f) {
+            if (!configLoaded || reloadTimer >= 0.35f) {
                 loadConfig();
             }
 
             clearDrawing();
 
-            if (!config.enabled) {
+            if (!config.enabled ||
+                (config.onlyPractice &&
+                 !editor &&
+                 !practiceAllowed)) {
                 restorePlayers();
 
                 p1.trail.clear();
                 p2.trail.clear();
 
-                return;
-            }
-
-            if (config.onlyPractice &&
-                !editor &&
-                !practiceAllowed) {
-                restorePlayers();
-
-                p1.trail.clear();
-                p2.trail.clear();
+                previousDeath1 = false;
+                previousDeath2 = false;
 
                 return;
             }
@@ -2546,9 +2451,7 @@ namespace {
                     ? layer->m_player2
                     : nullptr;
 
-            bool dual =
-                player2 != nullptr &&
-                !editMode;
+            bool dual = player2 != nullptr && !editMode;
 
             if (!editMode && !player1) {
                 restorePlayers();
@@ -2573,25 +2476,12 @@ namespace {
                 }
                 else if (wasDual) {
                     visibility2.restore();
-
                     p2.reset();
                 }
             }
             else {
-                p1.valid = false;
-                p2.valid = false;
-
-                p1.dead = false;
-                p2.dead = false;
-
-                p1.wave = false;
-                p1.spider = false;
-
-                p1.outerHW = 15.f;
-                p1.outerHH = 15.f;
-
-                p1.innerHW = 4.5f;
-                p1.innerHH = 4.5f;
+                p1.setEditorDefaults();
+                p2.setEditorDefaults();
             }
 
             wasDual = dual;
@@ -2606,11 +2496,8 @@ namespace {
                 player2 &&
                 player2->m_isDead;
 
-            bool newDeath1 =
-                dead1 && !previousDeath1;
-
-            bool newDeath2 =
-                dead2 && !previousDeath2;
+            bool newDeath1 = dead1 && !previousDeath1;
+            bool newDeath2 = dead2 && !previousDeath2;
 
             previousDeath1 = dead1;
             previousDeath2 = dead2;
@@ -2626,9 +2513,7 @@ namespace {
                 return;
             }
 
-            if (!ensureNodes(
-                    layer->m_objectLayer
-                )) {
+            if (!ensureNodes(layer->m_objectLayer)) {
                 restorePlayers();
                 return;
             }
@@ -2644,9 +2529,7 @@ namespace {
                 return;
             }
 
-            bool hide =
-                config.hidePlayer &&
-                !editMode;
+            bool hide = config.hidePlayer && !editMode;
 
             visibility1.apply(
                 player1,
@@ -2687,9 +2570,7 @@ namespace {
                     view
                 );
 
-                if (dual ||
-                    (editMode &&
-                     !p2.trail.empty())) {
+                if (dual || (editMode && !p2.trail.empty())) {
                     drawTrail(
                         p2,
                         config.p2DotColor,
@@ -2702,8 +2583,7 @@ namespace {
             if (!editMode) {
                 float cameraScale = std::abs(
                     static_cast<float>(
-                        layer->m_objectLayer
-                            ->getScaleX()
+                        layer->m_objectLayer->getScaleX()
                     )
                 );
 
@@ -2731,11 +2611,7 @@ namespace {
         }
     };
 
-} // namespace
-
-// ================================================================
-// PLAY LAYER
-// ================================================================
+}
 
 class $modify(IHPlayLayer, PlayLayer) {
     struct Fields {
@@ -2785,14 +2661,10 @@ class $modify(IHPlayLayer, PlayLayer) {
         }
 
         if (!overlay.config.enabled) {
-            overlay.clearDrawing();
+            overlay.reset();
         }
     }
 };
-
-// ================================================================
-// LEVEL EDITOR
-// ================================================================
 
 class $modify(IHEditorLayer, LevelEditorLayer) {
     struct Fields {
@@ -2807,8 +2679,7 @@ class $modify(IHEditorLayer, LevelEditorLayer) {
         }
 
         bool editMode =
-            this->m_playbackMode ==
-                PlaybackMode::Not;
+            this->m_playbackMode == PlaybackMode::Not;
 
         m_fields->overlay.update(
             this,
@@ -2820,23 +2691,11 @@ class $modify(IHEditorLayer, LevelEditorLayer) {
     }
 };
 
-// ================================================================
-// PAUSE LAYER
-// ================================================================
-
 class $modify(IHPauseLayer, PauseLayer) {
     void onToggleIH(CCObject* sender) {
         auto* mod = Mod::get();
 
-        if (!mod) {
-            return;
-        }
-
-        if (!mod->getSetting("enabled")) {
-            log::warn(
-                "IH: Missing 'enabled' setting"
-            );
-
+        if (!mod || !mod->getSetting("enabled")) {
             return;
         }
 
@@ -2852,9 +2711,8 @@ class $modify(IHPauseLayer, PauseLayer) {
             next
         );
 
-        auto* item = typeinfo_cast<
-            CCMenuItemSpriteExtra*
-        >(sender);
+        auto* item =
+            typeinfo_cast<CCMenuItemSpriteExtra*>(sender);
 
         if (item) {
             auto* sprite = ButtonSprite::create(
@@ -2868,7 +2726,6 @@ class $modify(IHPauseLayer, PauseLayer) {
 
             if (sprite) {
                 sprite->setScale(0.7f);
-
                 item->setNormalImage(sprite);
             }
         }
@@ -2883,20 +2740,17 @@ class $modify(IHPauseLayer, PauseLayer) {
     void customSetup() {
         PauseLayer::customSetup();
 
-        if (!readSetting<bool>(
-                "pause-button",
-                true
-            )) {
+        if (!readSetting<bool>("pause-button", true)) {
             return;
         }
 
-        if (!Mod::get()->getSetting("enabled")) {
+        auto* mod = Mod::get();
+
+        if (!mod || !mod->getSetting("enabled")) {
             return;
         }
 
-        if (this->getChildByID(
-                "ih-toggle-menu"_spr
-            )) {
+        if (this->getChildByID("ih-toggle-menu"_spr)) {
             return;
         }
 
@@ -2926,32 +2780,21 @@ class $modify(IHPauseLayer, PauseLayer) {
             return;
         }
 
-        auto* button =
-            CCMenuItemSpriteExtra::create(
-                sprite,
-                this,
-                menu_selector(
-                    IHPauseLayer::onToggleIH
-                )
-            );
+        auto* button = CCMenuItemSpriteExtra::create(
+            sprite,
+            this,
+            menu_selector(IHPauseLayer::onToggleIH)
+        );
 
         if (!button) {
             return;
         }
 
         menu->setID("ih-toggle-menu"_spr);
+        menu->setPosition(ccp(0.f, 0.f));
 
-        menu->setPosition(
-            ccp(0.f, 0.f)
-        );
-
-        button->setID(
-            "toggle-inversive-hitbox"_spr
-        );
-
-        button->setPosition(
-            ccp(34.f, 34.f)
-        );
+        button->setID("toggle-inversive-hitbox"_spr);
+        button->setPosition(ccp(34.f, 34.f));
 
         menu->addChild(button);
 

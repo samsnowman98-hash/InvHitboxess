@@ -136,7 +136,7 @@ namespace {
     };
 
     // -----------------------------------------------------------------
-    // Безопасные C++20-хелперы для чтения полей GD 2.2091
+    // Безопасные C++20/23-хелперы для чтения полей GD 2.2091
     // -----------------------------------------------------------------
 
     template <typename T>
@@ -190,6 +190,31 @@ namespace {
         return true;
     }
 
+    template <typename OBB>
+    bool extractOBBCorners(OBB* obb, CCPoint out[4]) {
+        if (!obb) return false;
+        if constexpr (requires { obb->m_corners; }) {
+            out[0] = obb->m_corners[0];
+            out[1] = obb->m_corners[1];
+            out[2] = obb->m_corners[2];
+            out[3] = obb->m_corners[3];
+            return true;
+        } else if constexpr (requires { obb->m_p1; obb->m_p2; obb->m_p3; obb->m_p4; }) {
+            out[0] = obb->m_p1;
+            out[1] = obb->m_p2;
+            out[2] = obb->m_p3;
+            out[3] = obb->m_p4;
+            return true;
+        } else if constexpr (requires { obb->m_p1_1; obb->m_p1_2; obb->m_p1_3; obb->m_p1_4; }) {
+            out[0] = obb->m_p1_1;
+            out[1] = obb->m_p1_2;
+            out[2] = obb->m_p1_3;
+            out[3] = obb->m_p1_4;
+            return true;
+        }
+        return false;
+    }
+
     template <typename T>
     bool tryGetOBBCorners(T* obj, bool forceUpdate, CCPoint out[4]) {
         if constexpr (requires { obj->updateOrientedBox(); }) {
@@ -206,22 +231,7 @@ namespace {
                 obb = obj->getOrientedBox();
             }
         }
-        if (!obb) return false;
-
-        if constexpr (requires { obb->m_corners; }) {
-            out[0] = obb->m_corners[0];
-            out[1] = obb->m_corners[1];
-            out[2] = obb->m_corners[2];
-            out[3] = obb->m_corners[3];
-            return true;
-        } else if constexpr (requires { obb->m_p1_1; obb->m_p1_2; obb->m_p1_3; obb->m_p1_4; }) {
-            out[0] = obb->m_p1_1;
-            out[1] = obb->m_p1_2;
-            out[2] = obb->m_p1_3;
-            out[3] = obb->m_p1_4;
-            return true;
-        }
-        return false;
+        return extractOBBCorners(obb, out);
     }
 
     template <typename T>
@@ -242,14 +252,14 @@ namespace {
         if constexpr (requires { obj->slopeFloorTop(); obj->slopeWallLeft(); }) {
             bool floorTop = obj->slopeFloorTop();
             bool wallLeft = obj->slopeWallLeft();
-            CCPoint bl = { r.getMinX(), r.getMinY() };
-            CCPoint br = { r.getMaxX(), r.getMinY() };
-            CCPoint tr = { r.getMaxX(), r.getMaxY() };
-            CCPoint tl = { r.getMinX(), r.getMaxY() };
-            if (floorTop && !wallLeft)      { out[0] = bl; out[1] = br; out[2] = tr; }
-            else if (floorTop && wallLeft)  { out[0] = bl; out[1] = br; out[2] = tl; }
-            else if (!floorTop && !wallLeft){ out[0] = tl; out[1] = tr; out[2] = br; }
-            else                            { out[0] = tl; out[1] = tr; out[2] = bl; }
+            CCPoint bl = ccp(r.getMinX(), r.getMinY());
+            CCPoint br = ccp(r.getMaxX(), r.getMinY());
+            CCPoint tr = ccp(r.getMaxX(), r.getMaxY());
+            CCPoint tl = ccp(r.getMinX(), r.getMaxY());
+            if (floorTop && !wallLeft)       { out[0] = bl; out[1] = br; out[2] = tr; }
+            else if (floorTop && wallLeft)   { out[0] = bl; out[1] = br; out[2] = tl; }
+            else if (!floorTop && !wallLeft) { out[0] = tl; out[1] = tr; out[2] = br; }
+            else                             { out[0] = tl; out[1] = tr; out[2] = bl; }
             return;
         }
 
@@ -273,7 +283,7 @@ namespace {
             float y = fy ? -ny[i] : ny[i];
             float rx = x * ca - y * sa;
             float ry = x * sa + y * ca;
-            out[i] = { cx + rx * hw, cy + ry * hh };
+            out[i] = ccp(cx + rx * hw, cy + ry * hh);
         }
     }
 
@@ -420,10 +430,10 @@ namespace {
         for (int q = 0; q < 4; q++) {
             for (int s = 0; s <= TrigLUT::kQuadArcSegs; s++) {
                 int lutIdx = q * kPerQuad + s;
-                poly[idx++] = {
+                poly[idx++] = ccp(
                     cornerX[q] + lut.arcCos[lutIdx] * R,
                     cornerY[q] + lut.arcSin[lutIdx] * R
-                };
+                );
             }
         }
         pushConvexFan(buf, poly, idx, col);
@@ -441,10 +451,10 @@ namespace {
         for (int i = 0; i < baseCount && n + 4 <= 16; i++) {
             float px = baseVerts[i].x;
             float py = baseVerts[i].y;
-            pts[n++] = { px - hw, py - hh };
-            pts[n++] = { px + hw, py - hh };
-            pts[n++] = { px + hw, py + hh };
-            pts[n++] = { px - hw, py + hh };
+            pts[n++] = ccp(px - hw, py - hh);
+            pts[n++] = ccp(px + hw, py - hh);
+            pts[n++] = ccp(px + hw, py + hh);
+            pts[n++] = ccp(px - hw, py + hh);
         }
 
         std::sort(pts, pts + n, [](CCPoint const& a, CCPoint const& b) {
@@ -480,8 +490,8 @@ namespace {
         constexpr int N = TrigLUT::kCircleSegs;
         for (int i = 0; i < N; i++) {
             int j = (i + 1) % N;
-            CCPoint p1 = { center.x + lut.circleCos[i] * radius, center.y + lut.circleSin[i] * radius };
-            CCPoint p2 = { center.x + lut.circleCos[j] * radius, center.y + lut.circleSin[j] * radius };
+            CCPoint p1 = ccp(center.x + lut.circleCos[i] * radius, center.y + lut.circleSin[i] * radius);
+            CCPoint p2 = ccp(center.x + lut.circleCos[j] * radius, center.y + lut.circleSin[j] * radius);
             pushTriangle(buf, center, p1, p2, col);
         }
     }
@@ -544,7 +554,7 @@ namespace {
             }
 
             if (recordTrail && pr.size.width > 0.f) {
-                CCPoint center = { pr.getMidX(), pr.getMidY() };
+                CCPoint center = ccp(pr.getMidX(), pr.getMidY());
                 if (!trail.empty()) {
                     float dx = center.x - trail.back().pos.x;
                     float dy = center.y - trail.back().pos.y;
@@ -771,12 +781,14 @@ namespace {
                 float a = -rot * kPi / 180.f;
                 float ca = std::cos(a);
                 float sa = std::sin(a);
-                CCPoint local[4] = { { -rx, -ry }, { rx, -ry }, { rx, ry }, { -rx, ry } };
+                CCPoint local[4] = {
+                    ccp(-rx, -ry), ccp(rx, -ry), ccp(rx, ry), ccp(-rx, ry)
+                };
                 for (int i = 0; i < 4; i++) {
-                    corners[i] = {
+                    corners[i] = ccp(
                         cx + (local[i].x * ca - local[i].y * sa),
                         cy + (local[i].x * sa + local[i].y * ca)
-                    };
+                    );
                 }
             }
 
@@ -796,12 +808,13 @@ namespace {
 
                 CCPoint p1 = trail[i].pos;
                 CCPoint p2 = trail[i + 1].pos;
-                CCPoint d = { p2.x - p1.x, p2.y - p1.y };
-                float len = std::sqrt(d.x * d.x + d.y * d.y);
+                float dx = p2.x - p1.x;
+                float dy = p2.y - p1.y;
+                float len = std::sqrt(dx * dx + dy * dy);
                 if (len < 0.001f) continue;
 
-                float nx = -d.y / len;
-                float ny =  d.x / len;
+                float nx = -dy / len;
+                float ny =  dx / len;
                 float w1 = thickness * (0.35f + 0.65f * t1);
                 float w2 = thickness * (0.35f + 0.65f * t2);
 
@@ -823,7 +836,7 @@ namespace {
             auto pr = p->getObjectRect();
             if (pr.size.width <= 0.f || pr.size.height <= 0.f) return;
 
-            CCPoint center = { pr.getMidX(), pr.getMidY() };
+            CCPoint center = ccp(pr.getMidX(), pr.getMidY());
 
             // Если в редакторе сильно отдалили камеру, слегка компенсируем размер, чтобы точка не пропала
             float scaleBoost = (cameraScale < 0.6f && cameraScale > 0.02f) ? (0.6f / cameraScale) : 1.f;
@@ -872,10 +885,10 @@ namespace {
 
             // 4 угла экрана -> мировые координаты (корректно работает даже при повороте камеры в 2.2)
             CCPoint scr[4] = {
-                objLayer->convertToNodeSpace({ 0.f, 0.f }),
-                objLayer->convertToNodeSpace({ winSize.width, 0.f }),
-                objLayer->convertToNodeSpace({ winSize.width, winSize.height }),
-                objLayer->convertToNodeSpace({ 0.f, winSize.height })
+                objLayer->convertToNodeSpace(ccp(0.f, 0.f)),
+                objLayer->convertToNodeSpace(ccp(winSize.width, 0.f)),
+                objLayer->convertToNodeSpace(ccp(winSize.width, winSize.height)),
+                objLayer->convertToNodeSpace(ccp(0.f, winSize.height))
             };
             float minX = std::min({ scr[0].x, scr[1].x, scr[2].x, scr[3].x }) - m_cfg.extraMargin;
             float maxX = std::max({ scr[0].x, scr[1].x, scr[2].x, scr[3].x }) + m_cfg.extraMargin;

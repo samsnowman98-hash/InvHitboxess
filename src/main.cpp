@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <deque>
 #include <vector>
 
 using namespace geode::prelude;
@@ -29,8 +28,8 @@ namespace {
 
     // Таблицы синусов/косинусов без вычисления тригонометрии каждый кадр
     struct TrigLUT {
-        static constexpr int kCircleSegs = 32;
-        static constexpr int kQuadArcSegs = 6; // 24 вершины для скруглённого прямоугольника
+        static constexpr int kCircleSegs = 24;
+        static constexpr int kQuadArcSegs = 8; // 32 вершины для плавного скругления пил
 
         std::array<float, kCircleSegs> circleCos{};
         std::array<float, kCircleSegs> circleSin{};
@@ -247,43 +246,48 @@ namespace {
         return fallbackRect.size;
     }
 
-    // 3 реальные вершины треугольного уклона (Slope) с учётом flipX, flipY и поворота
+    // 3 реальные вершины треугольного уклона (Slope) с учётом произвольного поворота, Rotate Trigger, flipX, flipY и scale
     void getSlopeTriangle(GameObject* obj, CCRect const& r, CCPoint out[3]) {
-        if constexpr (requires { obj->slopeFloorTop(); obj->slopeWallLeft(); }) {
-            bool floorTop = obj->slopeFloorTop();
-            bool wallLeft = obj->slopeWallLeft();
-            CCPoint bl = ccp(r.getMinX(), r.getMinY());
-            CCPoint br = ccp(r.getMaxX(), r.getMinY());
-            CCPoint tr = ccp(r.getMaxX(), r.getMaxY());
-            CCPoint tl = ccp(r.getMinX(), r.getMaxY());
-            if (floorTop && !wallLeft)       { out[0] = bl; out[1] = br; out[2] = tr; }
-            else if (floorTop && wallLeft)   { out[0] = bl; out[1] = br; out[2] = tl; }
-            else if (!floorTop && !wallLeft) { out[0] = tl; out[1] = tr; out[2] = br; }
-            else                             { out[0] = tl; out[1] = tr; out[2] = bl; }
-            return;
+        float rot = obj->getRotation();
+        float mod90 = std::abs(std::fmod(rot, 90.f));
+        bool isAxisAligned = (mod90 < 0.05f || mod90 > 89.95f);
+
+        if (isAxisAligned) {
+            if constexpr (requires { obj->slopeFloorTop(); obj->slopeWallLeft(); }) {
+                bool floorTop = obj->slopeFloorTop();
+                bool wallLeft = obj->slopeWallLeft();
+                CCPoint bl = ccp(r.getMinX(), r.getMinY());
+                CCPoint br = ccp(r.getMaxX(), r.getMinY());
+                CCPoint tr = ccp(r.getMaxX(), r.getMaxY());
+                CCPoint tl = ccp(r.getMinX(), r.getMaxY());
+                if (floorTop && !wallLeft)       { out[0] = bl; out[1] = br; out[2] = tr; }
+                else if (floorTop && wallLeft)   { out[0] = bl; out[1] = br; out[2] = tl; }
+                else if (!floorTop && !wallLeft) { out[0] = tl; out[1] = tr; out[2] = br; }
+                else                             { out[0] = tl; out[1] = tr; out[2] = bl; }
+                return;
+            }
         }
 
-        // Универсальный геометрический расчёт для базового текстурного треугольника /|
         float nx[3] = { -1.f,  1.f, 1.f };
         float ny[3] = { -1.f, -1.f, 1.f };
         bool fx = obj->isFlipX() ^ (obj->getScaleX() < 0.f);
         bool fy = obj->isFlipY() ^ (obj->getScaleY() < 0.f);
 
-        float a = -obj->getRotation() * kPi / 180.f;
+        CCSize rawSize = getUnrotatedObjSize(obj, r);
+        float hw = rawSize.width * 0.5f;
+        float hh = rawSize.height * 0.5f;
+
+        float a = -rot * kPi / 180.f;
         float ca = std::cos(a);
         float sa = std::sin(a);
 
         float cx = r.getMidX();
         float cy = r.getMidY();
-        float hw = r.size.width * 0.5f;
-        float hh = r.size.height * 0.5f;
 
         for (int i = 0; i < 3; i++) {
-            float x = fx ? -nx[i] : nx[i];
-            float y = fy ? -ny[i] : ny[i];
-            float rx = x * ca - y * sa;
-            float ry = x * sa + y * ca;
-            out[i] = ccp(cx + rx * hw, cy + ry * hh);
+            float x = (fx ? -nx[i] : nx[i]) * hw;
+            float y = (fy ? -ny[i] : ny[i]) * hh;
+            out[i] = ccp(cx + (x * ca - y * sa), cy + (x * sa + y * ca));
         }
     }
 
@@ -299,7 +303,7 @@ namespace {
         SlopeSolid,
         Orb,
         Interactive,
-        EditorTriggerBox // Не-тач триггер в редакторе (показывает собственный бокс)
+        EditorTriggerBox
     };
 
     bool isSpeedPortalID(int id) {
@@ -307,7 +311,6 @@ namespace {
     }
 
     bool isSpecialModifierBlockID(int id) {
-        // D, J, S, H, F блоки
         return id == 1755 || id == 1813 || id == 1829 || id == 1859 || id == 2866;
     }
 
@@ -315,43 +318,35 @@ namespace {
         int id = obj->m_objectID;
         int type = static_cast<int>(obj->m_objectType);
 
-        // Порталы скорости иногда имеют тип Modifier/Special, проверяем первыми
         if (isSpeedPortalID(id)) {
             return cfg.showInteractive ? ObjKind::Interactive : ObjKind::None;
         }
 
-        // Быстрый пропуск декораций (80%+ объектов уровня)
         if (type == 7) return ObjKind::None;
         if (checkNoTouch(obj)) return ObjKind::None;
 
         switch (type) {
-            // Шипы, пилы, анимированные хазарды
             case 2:
             case 47:
                 return ObjKind::Hazard;
 
-            // Уклоны (треугольные)
             case 25:
                 if (checkSlopeHazard(obj)) return ObjKind::SlopeHazard;
                 if (!cfg.showSolids || checkPassable(obj)) return ObjKind::None;
                 return ObjKind::SlopeSolid;
 
-            // Твёрдые блоки
             case 0:
                 if (!cfg.showSolids || checkPassable(obj)) return ObjKind::None;
                 return ObjKind::Solid;
 
-            // Разрушаемые блоки (убивают только Волну)
             case 20:
                 if (!isWave || !cfg.showSolids || checkPassable(obj)) return ObjKind::None;
                 return ObjKind::Solid;
 
-            // Все виды орбов (колец)
             case 11: case 12: case 29: case 32: case 35:
             case 36: case 37: case 38: case 43: case 46:
                 return cfg.showOrbs ? ObjKind::Orb : ObjKind::None;
 
-            // Порталы, пады, монеты и собираемые предметы
             case 3:  case 4:  case 5:  case 6:  case 8:  case 9:
             case 10: case 13: case 14: case 15: case 16: case 17:
             case 18: case 22: case 23: case 24: case 26: case 27:
@@ -359,7 +354,6 @@ namespace {
             case 42: case 44:
                 return cfg.showInteractive ? ObjKind::Interactive : ObjKind::None;
 
-            // Модификаторы и триггеры — ТОЛЬКО в редакторе
             case 19: case 39: case 40: case 45:
                 if (!isEditor || !cfg.showInteractive) return ObjKind::None;
                 if (isSpecialModifierBlockID(id) || checkTouchTriggered(obj)) {
@@ -413,7 +407,6 @@ namespace {
         }
     }
 
-    // Аналитическая сумма Минковского круга радиуса R и прямоугольника [-hw..hw] x [-hh..hh]
     void emitRoundedRectMinkowski(
         std::vector<ColorVert>& buf,
         float cx, float cy, float R, float hw, float hh,
@@ -439,7 +432,6 @@ namespace {
         pushConvexFan(buf, poly, idx, col);
     }
 
-    // Выпуклая оболочка на фиксированном стековом массиве (до 16 точек, 0 аллокаций в куче)
     void emitPolygonMinkowski(
         std::vector<ColorVert>& buf,
         CCPoint const* baseVerts, int baseCount,
@@ -503,6 +495,7 @@ namespace {
     struct TrailSample {
         CCPoint pos;
         float time = 0.f;
+        bool breakBefore = false;
     };
 
     struct PlayerMorphState {
@@ -510,20 +503,32 @@ namespace {
         float hazardHW = 15.f, hazardHH = 15.f;
         float solidHW  = 4.5f, solidHH  = 4.5f;
         float interHW  = 15.f, interHH  = 15.f;
-        std::deque<TrailSample> trail;
+
+        float trailClock = 0.f;
+        std::vector<TrailSample> trail;
+        size_t trailHead = 0;
 
         void reset() {
             initialized = false;
+            trailClock = 0.f;
             trail.clear();
+            trailHead = 0;
         }
 
-        void step(PlayerObject* p, float dt, bool smooth, float speed, float now, bool recordTrail, float maxHistory) {
+        void step(
+            PlayerObject* p,
+            float dt,
+            bool smooth,
+            float speed,
+            bool recordTrail,
+            bool unlimitedTrail,
+            float maxHistory
+        ) {
             if (!p) return;
 
             float vSize = (p->m_vehicleSize > 0.05f) ? p->m_vehicleSize : 1.f;
             auto pr = p->getObjectRect();
 
-            // В GD PlayerObject::getObjectRect() возвращает полный внешний бокс (30 * m_vehicleSize)
             float rawW = (pr.size.width > 0.1f) ? pr.size.width : (30.f * vSize);
             float rawH = (pr.size.height > 0.1f) ? pr.size.height : (30.f * vSize);
 
@@ -554,23 +559,33 @@ namespace {
             }
 
             if (recordTrail && pr.size.width > 0.f) {
+                trailClock += dt;
                 CCPoint center = ccp(pr.getMidX(), pr.getMidY());
-                if (!trail.empty()) {
+                bool needBreak = false;
+
+                if (trailHead < trail.size()) {
                     float dx = center.x - trail.back().pos.x;
                     float dy = center.y - trail.back().pos.y;
-                    // При телепорте или рестарте разрываем след
                     if (dx * dx + dy * dy > 160.f * 160.f) {
-                        trail.clear();
+                        needBreak = true;
                     }
                 }
-                if (trail.empty() || ccpDistanceSQ(center, trail.back().pos) > 0.15f) {
-                    trail.push_back({ center, now });
+
+                if (needBreak || trailHead >= trail.size() || ccpDistanceSQ(center, trail.back().pos) > 0.20f) {
+                    if (!unlimitedTrail || trail.size() < 200000) {
+                        trail.push_back({ center, trailClock, needBreak });
+                    }
                 }
-                while (!trail.empty() && (now - trail.front().time) > maxHistory) {
-                    trail.pop_front();
+
+                if (!unlimitedTrail) {
+                    while (trailHead < trail.size() && (trailClock - trail[trailHead].time) > maxHistory) {
+                        trailHead++;
+                    }
+                    if (trailHead > 512 && trailHead * 2 > trail.size()) {
+                        trail.erase(trail.begin(), trail.begin() + static_cast<std::ptrdiff_t>(trailHead));
+                        trailHead = 0;
+                    }
                 }
-            } else if (!recordTrail) {
-                trail.clear();
             }
         }
     };
@@ -586,12 +601,12 @@ namespace {
         ModConfig m_cfg;
         PlayerMorphState m_p1State;
         PlayerMorphState m_p2State;
-        float m_elapsed = 0.f;
         bool m_playersHiddenByMod = false;
+        bool m_wasEditorPlaying = false;
 
         std::array<std::vector<ColorVert>, LayerCount> m_fillVerts;
         std::array<std::vector<ColorVert>, LayerCount> m_outlineVerts;
-        std::vector<ColorVert> m_fgVerts; // След и двойные точки игроков
+        std::vector<ColorVert> m_fgVerts;
 
         static IHOverlayNode* create(GJBaseGameLayer* layer) {
             auto* ret = new IHOverlayNode();
@@ -674,13 +689,21 @@ namespace {
         void update(float dt) override {
             if (!m_gameLayer) return;
 
-            // Защита от огромного dt после долгого сворачивания игры
             float safeDt = std::clamp(dt, 0.f, 0.05f);
-            m_elapsed += safeDt;
 
             auto* editor = typeinfo_cast<LevelEditorLayer*>(m_gameLayer);
             bool isEditor = (editor != nullptr);
             bool isEditMode = isEditor && !checkEditorPlaying(editor);
+
+            // В редакторе сбрасываем след ТОЛЬКО при новом запуске тестирования
+            if (isEditor) {
+                bool isPlaying = !isEditMode;
+                if (isPlaying && !m_wasEditorPlaying) {
+                    m_p1State.reset();
+                    m_p2State.reset();
+                }
+                m_wasEditorPlaying = isPlaying;
+            }
 
             bool active = shouldRenderZones(isEditor, isEditMode);
             syncPlayerOpacity(active && m_cfg.hidePlayer && !isEditMode);
@@ -693,8 +716,8 @@ namespace {
                     dead ? 0.f : safeDt,
                     m_cfg.smoothMorph && !isEditMode,
                     m_cfg.morphSpeed,
-                    m_elapsed,
                     recordTrail && !dead,
+                    isEditor,
                     m_cfg.trailLength
                 );
             }
@@ -705,12 +728,14 @@ namespace {
                     dead ? 0.f : safeDt,
                     m_cfg.smoothMorph && !isEditMode,
                     m_cfg.morphSpeed,
-                    m_elapsed,
                     recordTrail && !dead,
+                    isEditor,
                     m_cfg.trailLength
                 );
-            } else {
+            } else if (!isEditMode) {
+                // В режиме паузы тестирования редактора сохраняем след P2, сбрасываем только если дуал выключен во время игры
                 m_p2State.trail.clear();
+                m_p2State.trailHead = 0;
             }
         }
 
@@ -719,7 +744,6 @@ namespace {
             ObjKind kind,
             ZoneLayer layer,
             float hw, float hh,
-            bool isEditMode,
             ccColor4B fillCol,
             ccColor4B outCol
         ) {
@@ -749,10 +773,9 @@ namespace {
                 return;
             }
 
-            // 3. Обычный прямоугольник без наклона (или поворот кратен 90°)
+            // 3. Неповёрнутый объект (rot == 0)
             float rot = obj->getRotation();
-            float mod90 = std::abs(std::fmod(rot, 90.f));
-            if (mod90 < 0.05f || mod90 > 89.95f) {
+            if (std::abs(rot) < 0.05f) {
                 pushQuad(
                     fillBuf,
                     rect.getMinX() - hw, rect.getMinY() - hh,
@@ -770,9 +793,9 @@ namespace {
                 return;
             }
 
-            // 4. Повёрнутый объект (портал, шип, пад, блок) — берём реальный OBB2D из движка GD
+            // 4. Повёрнутый объект (включая 90/180/270 и Rotate Trigger)
             CCPoint corners[4];
-            if (!tryGetOBBCorners(obj, isEditMode, corners)) {
+            if (!tryGetOBBCorners(obj, true, corners)) {
                 CCSize rawSize = getUnrotatedObjSize(obj, rect);
                 float rx = rawSize.width * 0.5f;
                 float ry = rawSize.height * 0.5f;
@@ -796,18 +819,45 @@ namespace {
             if (doOut) emitPolygonMinkowski(outBuf, corners, 4, hw + ow, hh + ow, outCol);
         }
 
-        void emitTrailRibbon(std::deque<TrailSample> const& trail, ccColor3B color, float thickness) {
-            if (trail.size() < 2 || m_cfg.trailLength <= 0.01f) return;
+        void emitTrailRibbon(
+            PlayerMorphState const& st,
+            ccColor3B color,
+            float thickness,
+            bool unlimited,
+            CCRect const& view
+        ) {
+            if (st.trail.size() <= st.trailHead + 1) return;
+            if (!unlimited && m_cfg.trailLength <= 0.01f) return;
 
-            for (size_t i = 0; i + 1 < trail.size(); i++) {
-                float age1 = m_elapsed - trail[i].time;
-                float age2 = m_elapsed - trail[i + 1].time;
-                float t1 = std::clamp(1.f - age1 / m_cfg.trailLength, 0.f, 1.f);
-                float t2 = std::clamp(1.f - age2 / m_cfg.trailLength, 0.f, 1.f);
-                if (t1 <= 0.f && t2 <= 0.f) continue;
+            float vMinX = view.getMinX();
+            float vMaxX = view.getMaxX();
+            float vMinY = view.getMinY();
+            float vMaxY = view.getMaxY();
 
-                CCPoint p1 = trail[i].pos;
-                CCPoint p2 = trail[i + 1].pos;
+            for (size_t i = st.trailHead; i + 1 < st.trail.size(); i++) {
+                auto const& s1 = st.trail[i];
+                auto const& s2 = st.trail[i + 1];
+                if (s2.breakBefore) continue;
+
+                CCPoint p1 = s1.pos;
+                CCPoint p2 = s2.pos;
+
+                // Отсечение сегментов следа за пределами экрана (критично для длинных уровней в редакторе)
+                if (std::max(p1.x, p2.x) < vMinX || std::min(p1.x, p2.x) > vMaxX ||
+                    std::max(p1.y, p2.y) < vMinY || std::min(p1.y, p2.y) > vMaxY) {
+                    continue;
+                }
+
+                float t1 = 1.f;
+                float t2 = 1.f;
+                if (!unlimited) {
+                    float age1 = st.trailClock - s1.time;
+                    float age2 = st.trailClock - s2.time;
+                    t1 = std::clamp(1.f - age1 / m_cfg.trailLength, 0.f, 1.f);
+                    t2 = std::clamp(1.f - age2 / m_cfg.trailLength, 0.f, 1.f);
+                    if (t1 <= 0.f && t2 <= 0.f) continue;
+                }
+
                 float dx = p2.x - p1.x;
                 float dy = p2.y - p1.y;
                 float len = std::sqrt(dx * dx + dy * dy);
@@ -815,8 +865,8 @@ namespace {
 
                 float nx = -dy / len;
                 float ny =  dx / len;
-                float w1 = thickness * (0.35f + 0.65f * t1);
-                float w2 = thickness * (0.35f + 0.65f * t2);
+                float w1 = unlimited ? thickness : (thickness * (0.35f + 0.65f * t1));
+                float w2 = unlimited ? thickness : (thickness * (0.35f + 0.65f * t2));
 
                 ccColor4B c1 = { color.r, color.g, color.b, static_cast<GLubyte>(195.f * t1) };
                 ccColor4B c2 = { color.r, color.g, color.b, static_cast<GLubyte>(195.f * t2) };
@@ -838,23 +888,18 @@ namespace {
 
             CCPoint center = ccp(pr.getMidX(), pr.getMidY());
 
-            // Если в редакторе сильно отдалили камеру, слегка компенсируем размер, чтобы точка не пропала
             float scaleBoost = (cameraScale < 0.6f && cameraScale > 0.02f) ? (0.6f / cameraScale) : 1.f;
             float outerR = m_cfg.dotSize * scaleBoost;
             float haloR  = outerR + (0.35f * scaleBoost);
             float innerR = std::max(0.25f * scaleBoost, outerR * m_cfg.pinpointRatio);
 
-            // Контрастный цвет микро-точки посередине (тёмный для светлой точки, белый для тёмной)
             int luma = (outerColor.r * 299 + outerColor.g * 587 + outerColor.b * 114) / 1000;
             ccColor4B innerCol = (luma > 110)
                 ? ccColor4B{ 15, 15, 20, 255 }
                 : ccColor4B{ 255, 255, 255, 255 };
 
-            // 1. Тонкий тёмный ореол снаружи
             emitFilledCircle(m_fgVerts, center, haloR, ccColor4B{ 0, 0, 0, 175 });
-            // 2. Ровный внешний круг игрока
             emitFilledCircle(m_fgVerts, center, outerR, ccColor4B{ outerColor.r, outerColor.g, outerColor.b, 255 });
-            // 3. Микро-точка строго в центре (при касании края зоны лежит ровно на границе)
             emitFilledCircle(m_fgVerts, center, innerR, innerCol);
         }
 
@@ -867,7 +912,6 @@ namespace {
 
             if (!m_gameLayer || !m_gameLayer->m_objectLayer) return;
 
-            // Лёгкое обновление кэша настроек (~4 раза в секунду, даже на паузе)
             if (CCDirector::sharedDirector()->getTotalFrames() % 15 == 0) {
                 m_cfg.reload();
             }
@@ -883,7 +927,6 @@ namespace {
             auto* objLayer = m_gameLayer->m_objectLayer;
             auto winSize = CCDirector::sharedDirector()->getWinSize();
 
-            // 4 угла экрана -> мировые координаты (корректно работает даже при повороте камеры в 2.2)
             CCPoint scr[4] = {
                 objLayer->convertToNodeSpace(ccp(0.f, 0.f)),
                 objLayer->convertToNodeSpace(ccp(winSize.width, 0.f)),
@@ -899,7 +942,6 @@ namespace {
             float camScale = std::abs(objLayer->getScaleX());
             if (camScale < 0.001f) camScale = 1.f;
 
-            // В режиме стройки редактора, если игрок ещё не инициализирован, берём стандартный куб 30x30
             if (isEditMode && !m_p1State.initialized) {
                 m_p1State.hazardHW = 15.f; m_p1State.hazardHH = 15.f;
                 m_p1State.solidHW  = 4.5f; m_p1State.solidHH  = 4.5f;
@@ -950,7 +992,6 @@ namespace {
             ccColor4B solFill2 = makeCol(m_cfg.p2SolidColor, fillA);
             ccColor4B solOut2  = brighten(m_cfg.p2SolidColor, outA);
 
-            // Быстрый грубый допуск по позиции до вызова тяжёлого getObjectRect()
             constexpr float kBroadPad = 260.f;
             float broadMinX = minX - kBroadPad;
             float broadMaxX = maxX + kBroadPad;
@@ -960,21 +1001,21 @@ namespace {
             if (m_gameLayer->m_objects && (fillA > 0 || (m_cfg.zoneOutline && outA > 0))) {
                 for (auto* obj : CCArrayExt<GameObject*>(m_gameLayer->m_objects)) {
                     if (!obj) continue;
-                    if (obj == m_gameLayer->m_player1 || obj == m_gameLayer->m_player2) continue;
-                    if (!isEditMode && obj->m_isGroupDisabled) continue;
+                    // Быстрый пропуск декораций и объектов за экраном ДО тяжёлого classifyObject
+                    if (static_cast<int>(obj->m_objectType) == 7) continue;
 
-                    // 1. Быстрая фильтрация по типу (отсекает декорации за 1 проверку)
-                    ObjKind kind = classifyObject(obj, isEditor, p1Wave || p2Wave, m_cfg);
-                    if (kind == ObjKind::None) continue;
-
-                    // 2. Быстрое отсечение по координатам без вычисления матриц и боксов
                     float px = obj->getPositionX();
                     float py = obj->getPositionY();
                     if (px < broadMinX || px > broadMaxX || py < broadMinY || py > broadMaxY) {
                         continue;
                     }
 
-                    // 3. Точная проверка попадания в камеру
+                    if (obj == m_gameLayer->m_player1 || obj == m_gameLayer->m_player2) continue;
+                    if (!isEditMode && obj->m_isGroupDisabled) continue;
+
+                    ObjKind kind = classifyObject(obj, isEditor, p1Wave || p2Wave, m_cfg);
+                    if (kind == ObjKind::None) continue;
+
                     auto r = obj->getObjectRect();
                     float maxInflate = std::max({ m_p1State.hazardHW, m_p1State.interHW, 20.f });
                     CCRect expanded(
@@ -983,20 +1024,19 @@ namespace {
                     );
                     if (!view.intersectsRect(expanded)) continue;
 
-                    // 4. Построение геометрии в соответствующий цветовой слой
                     switch (kind) {
                         case ObjKind::Hazard:
                         case ObjKind::SlopeHazard:
                             appendObjectZone(
                                 obj, kind, LayerHazardP1,
                                 m_p1State.hazardHW, m_p1State.hazardHH,
-                                isEditMode, hazFill1, hazOut1
+                                hazFill1, hazOut1
                             );
                             if (asymHazard) {
                                 appendObjectZone(
                                     obj, kind, LayerHazardP2,
                                     m_p2State.hazardHW, m_p2State.hazardHH,
-                                    isEditMode, hazFill2, hazOut2
+                                    hazFill2, hazOut2
                                 );
                             }
                             break;
@@ -1008,14 +1048,14 @@ namespace {
                                 appendObjectZone(
                                     obj, kind, LayerSolidP1,
                                     m_p1State.solidHW, m_p1State.solidHH,
-                                    isEditMode, solFill1, solOut1
+                                    solFill1, solOut1
                                 );
                             }
                             if (asymSolid && (!isBreakable || p2Wave)) {
                                 appendObjectZone(
                                     obj, kind, LayerSolidP2,
                                     m_p2State.solidHW, m_p2State.solidHH,
-                                    isEditMode, solFill2, solOut2
+                                    solFill2, solOut2
                                 );
                             }
                             break;
@@ -1025,7 +1065,7 @@ namespace {
                             appendObjectZone(
                                 obj, kind, LayerOrb,
                                 m_p1State.interHW, m_p1State.interHH,
-                                isEditMode, orbFill, orbOut
+                                orbFill, orbOut
                             );
                             break;
 
@@ -1033,7 +1073,7 @@ namespace {
                             appendObjectZone(
                                 obj, kind, LayerInteractive,
                                 m_p1State.interHW, m_p1State.interHH,
-                                isEditMode, intFill, intOut
+                                intFill, intOut
                             );
                             break;
 
@@ -1041,7 +1081,7 @@ namespace {
                             appendObjectZone(
                                 obj, kind, LayerInteractive,
                                 0.f, 0.f,
-                                isEditMode, intFill, intOut
+                                intFill, intOut
                             );
                             break;
 
@@ -1051,15 +1091,16 @@ namespace {
                 }
             }
 
-            // След и двойные центральные точки игроков (только во время игры / плейтеста)
-            if (!isEditMode) {
+            // След рисуется и в игре, и в редакторе (даже после остановки тестирования)
+            if (m_cfg.showTrail) {
                 float trailWidth = std::max(0.35f, m_cfg.dotSize * 0.35f);
-                if (m_cfg.showTrail) {
-                    emitTrailRibbon(m_p1State.trail, m_cfg.p1DotColor, trailWidth);
-                    if (hasDual) {
-                        emitTrailRibbon(m_p2State.trail, m_cfg.p2DotColor, trailWidth);
-                    }
+                emitTrailRibbon(m_p1State, m_cfg.p1DotColor, trailWidth, isEditor, view);
+                if (hasDual || (isEditMode && m_p2State.trail.size() > m_p2State.trailHead + 1)) {
+                    emitTrailRibbon(m_p2State, m_cfg.p2DotColor, trailWidth, isEditor, view);
                 }
+            }
+
+            if (!isEditMode) {
                 emitPlayerPinpointDot(m_gameLayer->m_player1, m_cfg.p1DotColor, camScale);
                 if (hasDual) {
                     emitPlayerPinpointDot(m_gameLayer->m_player2, m_cfg.p2DotColor, camScale);
@@ -1104,11 +1145,13 @@ namespace {
             ccGLBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
             if (anyZone) {
-                GLint stencilBits = 0;
-                glGetIntegerv(GL_STENCIL_BITS, &stencilBits);
+                static GLint s_stencilBits = -1;
+                if (s_stencilBits < 0) {
+                    glGetIntegerv(GL_STENCIL_BITS, &s_stencilBits);
+                }
                 GLboolean wasStencil = glIsEnabled(GL_STENCIL_TEST);
 
-                if (stencilBits > 0) {
+                if (s_stencilBits > 0) {
                     glEnable(GL_STENCIL_TEST);
                     glStencilMask(0xFF);
                     glClearStencil(0);
@@ -1118,12 +1161,9 @@ namespace {
                         if (m_fillVerts[i].empty() && m_outlineVerts[i].empty()) continue;
                         GLint refVal = i + 1;
 
-                        // Каждый пиксель слоя закрашивается строго один раз -> 0 швов и склеек
                         glStencilFunc(GL_NOTEQUAL, refVal, 0xFF);
                         glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
                         drawBuffer(m_fillVerts[i]);
-
-                        // Внешний контур рисуется только там, где ещё нет внутренней заливки этого слоя
                         drawBuffer(m_outlineVerts[i]);
                     }
 
@@ -1138,7 +1178,6 @@ namespace {
                 }
             }
 
-            // Точки и след всегда поверх всех зон
             drawBuffer(m_fgVerts);
         }
     };
@@ -1200,7 +1239,6 @@ class $modify(IHPauseLayer, PauseLayer) {
             }
         }
 
-        // Сразу применяем видимость игрока даже на паузе
         if (auto* pl = PlayLayer::get()) {
             if (auto* ov = ensureOverlay(pl)) {
                 ov->m_cfg.reload();

@@ -571,7 +571,7 @@ namespace {
     struct PlayerMorphState {
         bool initialized = false;
         float hazardHW = 15.f, hazardHH = 15.f;
-        float solidHW  = 15.f, solidHH  = 15.f;
+        float solidHW  = 4.5f, solidHH  = 4.5f;
         float interHW  = 15.f, interHH  = 15.f;
 
         float trailClock = 0.f;
@@ -606,12 +606,12 @@ namespace {
             float fullHW = alreadyWaveShrunk ? (15.f * vSize) : (rawW * 0.5f);
             float fullHH = alreadyWaveShrunk ? (15.f * vSize) : (rawH * 0.5f);
 
-            // Хазарды: полный бокс у всех форм, у волны — внутренний маленький
+            // Хазарды: полный бокс у всех форм, у волны — внутренний маленький (0.3x)
             float targetHazHW   = p->m_isDart ? (fullHW * 0.3f) : fullHW;
             float targetHazHH   = p->m_isDart ? (fullHH * 0.3f) : fullHH;
-            // Твёрдые блоки: всегда полный бокс (реальная граница остановки у стены)
-            float targetSolidHW = fullHW;
-            float targetSolidHH = fullHH;
+            // Твёрдые блоки: смертельная зона определяется внутренним (синим) хитбоксом игрока (0.3x)
+            float targetSolidHW = fullHW * 0.3f;
+            float targetSolidHH = fullHH * 0.3f;
             // Интерактив (орбы, порталы, пады): полный бокс
             float targetInterHW = fullHW;
             float targetInterHH = fullHH;
@@ -1032,7 +1032,7 @@ namespace {
 
             if (isEditMode && !m_p1State.initialized) {
                 m_p1State.hazardHW = 15.f; m_p1State.hazardHH = 15.f;
-                m_p1State.solidHW  = 15.f; m_p1State.solidHH  = 15.f;
+                m_p1State.solidHW  = 4.5f; m_p1State.solidHH  = 4.5f;
                 m_p1State.interHW  = 15.f; m_p1State.interHH  = 15.f;
                 m_p1State.initialized = true;
             }

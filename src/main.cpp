@@ -24,6 +24,9 @@
 //    прямо из OBB2D::m_corners.
 // 5. Смерть от блока (краш) определяется ВНУТРЕННИМ хитбоксом игрока (~0.3x
 //    внешнего); волна умирает от ЛЮБОГО касания блока — у неё внешний бокс.
+//    Для волны блоки красятся КРАСНЫМ, кроме д-блоков (блоков, поставленных
+//    ПОВЕРХ других блоков/слоупов): по ним волна скользит — они СИНИЕ.
+//    Остальные режимы — обычная литая зона цвета блока, без окраски.
 // 6. Слоупы: угол наклона = atan(h/w) (GameObject::getSlopeAngle), т.е.
 //    хитбокс слоупа — диагональ ПОЛОВИНЫ его rect. Катание по слоупу
 //    коллидирует внешним боксом: центр игрока едет ровно ПО ГРАНИЦЕ
@@ -52,6 +55,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace geode::prelude;
@@ -530,8 +534,8 @@ namespace {
         }
     }
 
-    // Палитра зоны: заливка/обводка + цвета граней блока — "врезание"
-    // (летальная грань) и "можно идти" (проходимая грань).
+    // Палитра зоны: заливка/обводка + цвета волны: lethal — летальный блок
+    // (красный), walk — д-блок, по которому волна скользит (синий).
     struct ZonePalette {
         ccColor4B fill;
         ccColor4B out;
@@ -539,48 +543,34 @@ namespace {
         ccColor4B walk;
     };
 
-    CCPoint polygonCentroid(CCPoint const* p, int n) {
-        CCPoint c = ccp(0.f, 0.f);
-        if (n <= 0) return c;
-        for (int i = 0; i < n; i++) { c.x += p[i].x; c.y += p[i].y; }
-        return ccp(c.x / n, c.y / n);
-    }
-
-    // Полосы по сторонам выпуклого контура (CCW): ребро с наружной
-    // нормалью, близкой к walkN (dot > 0.5), — проходимая грань
-    // (walkCol), остальные — летальные (lethalCol). Полосы идут внутрь
-    // контура шириной bandW. Добавлять в буфер их нужно ДО заливки:
-    // стенсил-дедуп (каждый пиксель красится ровно один раз за слой)
-    // не даст заливке перекрасить полосы, а дубли и пересечения блоков
-    // не будут пересвечивать друг друга — слияние зон ровное.
-    void emitSideBands(
-        std::vector<ColorVert>& buf,
-        CCPoint const* hull, int n,
-        CCPoint const& walkN,
-        float bandW,
-        ccColor4B walkCol,
-        ccColor4B lethalCol
-    ) {
-        if (n < 3 || bandW <= 0.01f) return;
-        CCPoint c = polygonCentroid(hull, n);
-        for (int i = 0; i < n; i++) {
-            CCPoint const& a = hull[i];
-            CCPoint const& b = hull[(i + 1) % n];
-            float ex = b.x - a.x;
-            float ey = b.y - a.y;
-            float len = std::sqrt(ex * ex + ey * ey);
-            if (len < 1e-5f) continue;
-            CCPoint nrm = ccp(ey / len, -ex / len);
-            CCPoint mid = ccp((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
-            if (nrm.x * (mid.x - c.x) + nrm.y * (mid.y - c.y) < 0.f) {
-                nrm = ccp(-nrm.x, -nrm.y);
+    // SAT-тест пересечения двух выпуклых контуров. СТРОГИЙ: касание по
+    // ребру/вершине — НЕ пересечение (обычная платформа из соседних
+    // блоков д-блоками не считается; нужна положительная площадь
+    // наложения, как у блока, поставленного поверх другого).
+    bool convexPolysOverlap(CCPoint const* A, int na, CCPoint const* B, int nb) {
+        auto separated = [](CCPoint const* P, int np, CCPoint const* Q, int nq) {
+            for (int i = 0; i < np; i++) {
+                CCPoint const& a = P[i];
+                CCPoint const& b = P[(i + 1) % np];
+                float ax = -(b.y - a.y);
+                float ay = (b.x - a.x);
+                float minP = 1e9f, maxP = -1e9f;
+                for (int j = 0; j < np; j++) {
+                    float d = P[j].x * ax + P[j].y * ay;
+                    minP = std::min(minP, d);
+                    maxP = std::max(maxP, d);
+                }
+                float minQ = 1e9f, maxQ = -1e9f;
+                for (int j = 0; j < nq; j++) {
+                    float d = Q[j].x * ax + Q[j].y * ay;
+                    minQ = std::min(minQ, d);
+                    maxQ = std::max(maxQ, d);
+                }
+                if (maxP <= minQ || maxQ <= minP) return true;
             }
-            ccColor4B col = (nrm.x * walkN.x + nrm.y * walkN.y) > 0.5f ? walkCol : lethalCol;
-            CCPoint aIn = ccp(a.x - nrm.x * bandW, a.y - nrm.y * bandW);
-            CCPoint bIn = ccp(b.x - nrm.x * bandW, b.y - nrm.y * bandW);
-            pushTriangle(buf, a, b, bIn, col);
-            pushTriangle(buf, a, bIn, aIn, col);
-        }
+            return false;
+        };
+        return !separated(A, na, B, nb) && !separated(B, nb, A, na);
     }
 
     // Сумма Минковского произвольного выпуклого основания с набором
@@ -836,6 +826,29 @@ namespace {
         }
     }
 
+    // Видимый блок/слоуп, собранный за кадр для поиска д-блоков волны.
+    struct WaveSolidItem {
+        GameObject* obj;
+        ObjKind kind;
+        float x0, y0, x1, y1;
+    };
+
+    // Реальный контур хитбокса блока/слоупа (с учётом поворота и флипов)
+    // для SAT-теста д-блоков. Возвращает число вершин (3 или 4).
+    int zoneShapePoly(GameObject* obj, ObjKind kind, CCPoint* out) {
+        if (kind == ObjKind::SlopeSolid) {
+            getSlopeTriangle(obj, out);
+            return 3;
+        }
+        if (getObjectHitboxCorners(obj, out)) return 4;
+        CCRect r = obj->getObjectRect();
+        out[0] = ccp(r.getMinX(), r.getMinY());
+        out[1] = ccp(r.getMaxX(), r.getMinY());
+        out[2] = ccp(r.getMaxX(), r.getMaxY());
+        out[3] = ccp(r.getMinX(), r.getMaxY());
+        return 4;
+    }
+
     // -----------------------------------------------------------------
     // Состояние анимации хитбокса и следа для каждого игрока.
     // Размеры берем ТОЛЬКО из getObjectRect() — это истинный внешний
@@ -996,7 +1009,8 @@ namespace {
             // отпечаток входов
             float x = 0.f, y = 0.f, rotX = 0.f, rotY = 0.f, sx = 0.f, sy = 0.f;
             bool fx = false, fy = false, disabled = false, fixRadius = false;
-            bool wave = false; // режим волны у игрока этого слоя
+            bool wave = false;    // режим волны у игрока этого слоя
+            bool stacked = false; // д-блок: стоит поверх другого блока/слоупа
             float exHW = 0.f, exHH = 0.f;
             int kind = -1, layer = -1;
             uint32_t cfgVer = 0;
@@ -1005,6 +1019,11 @@ namespace {
 
         std::unordered_map<uint64_t, ZoneCacheEntry> m_zoneCache;
         ZoneCacheEntry m_scratch;
+        // Д-блоки волны: видимые блоки/слоупы, собранные за кадр, и
+        // пометка «стоит поверх другого блока/слоупа» (волна по таким
+        // местам скользит — зона красится синим вместо красного).
+        std::vector<WaveSolidItem> m_waveSolids;
+        std::unordered_set<GameObject*> m_stackedSet;
         uint32_t m_frameNo = 0;
 
         static IHOverlayNode* create(GJBaseGameLayer* layer) {
@@ -1243,6 +1262,26 @@ namespace {
             ccColor4B fillCol = pal.fill;
             ccColor4B outCol  = pal.out;
             (void)layer;
+            (void)player;
+
+            // Окраска блоков ТОЛЬКО для волны: все блоки/слоупы для неё
+            // летальны — красные. Исключение — д-блоки (стоящие поверх
+            // других блоков/слоупов): по ним волна скользит, они красятся
+            // синим. Остальные режимы — обычная литая зона без окраски.
+            if ((kind == ObjKind::Solid || kind == ObjKind::SlopeSolid) && st.isWave) {
+                bool stacked = m_stackedSet.count(obj) != 0;
+                ccColor3B base = stacked
+                    ? ccColor3B{ pal.walk.r, pal.walk.g, pal.walk.b }
+                    : ccColor3B{ pal.lethal.r, pal.lethal.g, pal.lethal.b };
+                fillCol = ccColor4B{ base.r, base.g, base.b, pal.fill.a };
+                outCol = ccColor4B{
+                    static_cast<GLubyte>(std::min(255, base.r + 55)),
+                    static_cast<GLubyte>(std::min(255, base.g + 55)),
+                    static_cast<GLubyte>(std::min(255, base.b + 55)),
+                    pal.out.a
+                };
+            }
+
             e.x = obj->getPositionX();
             e.y = obj->getPositionY();
             bool doOut = m_cfg.zoneOutline && m_cfg.outlineOpacity > 0 && m_cfg.outlineWidth > 0.01f;
@@ -1275,49 +1314,6 @@ namespace {
             if (isSlope) {
                 CCPoint tri[3];
                 getSlopeTriangle(obj, tri);
-
-                // Слоуп-БЛОК: полосная окраска граней. Диагональ (гипотенуза;
-                // прямой угол треугольника — tri[1]) — проходимая грань
-                // (синяя), катеты — "врезание" (красные). Нормаль гипотенузы
-                // строится из ТЕКУЩИХ вершин: поворот слоупа триггером или в
-                // редакторе меняет нормали, и окраска пересчитывается (кэш
-                // сбрасывается по отпечатку поворота). Волна умирает от
-                // любого касания слоупа — весь он красный.
-                if (kind == ObjKind::SlopeSolid) {
-                    CCPoint hull[64];
-                    int nHull = 0;
-                    {
-                        std::vector<ColorVert> tmp;
-                        emitBoxMinkowski(tmp, tri, 3, exHW, exHH, fillCol, hull, &nHull);
-                    }
-                    if (nHull >= 3) {
-                        float ex2 = tri[2].x - tri[0].x;
-                        float ey2 = tri[2].y - tri[0].y;
-                        float len = std::sqrt(ex2 * ex2 + ey2 * ey2);
-                        CCPoint walkN = ccp(0.f, 1.f);
-                        if (len > 1e-5f) {
-                            CCPoint n1 = ccp(-ey2 / len, ex2 / len);
-                            CCPoint mid = ccp((tri[0].x + tri[2].x) * 0.5f,
-                                              (tri[0].y + tri[2].y) * 0.5f);
-                            if (n1.x * (mid.x - tri[1].x) + n1.y * (mid.y - tri[1].y) < 0.f) {
-                                n1 = ccp(-n1.x, -n1.y);
-                            }
-                            walkN = n1;
-                        }
-                        float bandW = doOut ? ow : std::min(3.f, std::min(exHW, exHH) * 0.6f);
-                        bool wave = st.isWave;
-                        emitSideBands(fillBuf, hull, nHull, walkN, bandW,
-                            wave ? pal.lethal : pal.walk, pal.lethal);
-                        ccColor4B fillC = wave
-                            ? ccColor4B{ pal.lethal.r, pal.lethal.g, pal.lethal.b, fillCol.a }
-                            : fillCol;
-                        pushConvexFan(fillBuf, hull, nHull, fillC);
-                    }
-                    captureHotRecordPoly(e, hull, nHull);
-                    return;
-                }
-
-                // Слоуп-опасность: как раньше — заливка + обводка-кольцо.
                 CCPoint hull[64];
                 int nHull = 0;
                 float fillHW = std::max(0.f, exHW - ow);
@@ -1341,21 +1337,13 @@ namespace {
             float R = obj->getObjectRadius();
             if (R > 0.f) {
                 CCPoint center = obj->getRealPosition();
-                // Волна: круглый блок для неё летален целиком — красим красным.
-                bool waveSolid = (kind == ObjKind::Solid && st.isWave);
-                ccColor4B effFill = waveSolid
-                    ? ccColor4B{ pal.lethal.r, pal.lethal.g, pal.lethal.b, fillCol.a }
-                    : fillCol;
-                ccColor4B effOut = waveSolid
-                    ? ccColor4B{ pal.lethal.r, pal.lethal.g, pal.lethal.b, outCol.a }
-                    : outCol;
                 if (fixRadius) {
                     float zoneR = R + exHW;
                     if (doOut) {
-                        emitFilledCircle(outBuf, center, zoneR, effOut);
-                        emitFilledCircle(fillBuf, center, std::max(0.f, zoneR - ow), effFill);
+                        emitFilledCircle(outBuf, center, zoneR, outCol);
+                        emitFilledCircle(fillBuf, center, std::max(0.f, zoneR - ow), fillCol);
                     } else {
-                        emitFilledCircle(fillBuf, center, zoneR, effFill);
+                        emitFilledCircle(fillBuf, center, zoneR, fillCol);
                     }
                     e.shape = HotShape::Disk;
                     e.center = center;
@@ -1375,29 +1363,29 @@ namespace {
                 if (doOut) {
                     for (int sx = -1; sx <= 1; sx += 2) {
                         for (int sy = -1; sy <= 1; sy += 2) {
-                            emitFilledCircle(outBuf, ccp(center.x + sx * exHW, center.y + sy * exHH), R, effOut);
+                            emitFilledCircle(outBuf, ccp(center.x + sx * exHW, center.y + sy * exHH), R, outCol);
                         }
                     }
                     pushQuad(outBuf,
                         center.x - exHW, center.y - exHH,
-                        center.x + exHW, center.y + exHH, effOut);
+                        center.x + exHW, center.y + exHH, outCol);
                     for (int sx = -1; sx <= 1; sx += 2) {
                         for (int sy = -1; sy <= 1; sy += 2) {
-                            emitFilledCircle(fillBuf, ccp(center.x + sx * exHW, center.y + sy * exHH), fillR, effFill);
+                            emitFilledCircle(fillBuf, ccp(center.x + sx * exHW, center.y + sy * exHH), fillR, fillCol);
                         }
                     }
                     pushQuad(fillBuf,
                         center.x - (exHW - ow), center.y - (exHH - ow),
-                        center.x + (exHW - ow), center.y + (exHH - ow), effFill);
+                        center.x + (exHW - ow), center.y + (exHH - ow), fillCol);
                 } else {
                     for (int sx = -1; sx <= 1; sx += 2) {
                         for (int sy = -1; sy <= 1; sy += 2) {
-                            emitFilledCircle(fillBuf, ccp(center.x + sx * exHW, center.y + sy * exHH), R, effFill);
+                            emitFilledCircle(fillBuf, ccp(center.x + sx * exHW, center.y + sy * exHH), R, fillCol);
                         }
                     }
                     pushQuad(fillBuf,
                         center.x - exHW, center.y - exHH,
-                        center.x + exHW, center.y + exHH, effFill);
+                        center.x + exHW, center.y + exHH, fillCol);
                 }
                 return;
             }
@@ -1405,6 +1393,15 @@ namespace {
             // 3. Повёрнутый на произвольный угол объект (m_shouldUseOuterOb —
             //    флаг GD из updateIsOriented; раньше код проверял несуществующее
             //    m_isOriented, и все повёрнутые объекты шли по неверной ветке).
+            //    ИСПРАВЛЕНО (лаги/растяжение): раньше повёрнутые ОПАСНОСТИ
+            //    строились как Minkowski(OBB объекта, РЕАЛЬНЫЙ OBB игрока)
+            //    вообще без кэша — при вращении кубика и наклоне кораблика/
+            //    UFO зона пересчитывалась каждый кадр и «странно тянулась»
+            //    вслед за поворотом игрока. Теперь зона = OBB объекта +
+            //    ОСЕВОЙ внешний бокс игрока: стабильный надмножество
+            //    вращающегося OBB (AABB повёрнутого OBB всегда ⊇ OBB),
+            //    без морфинга и без покадрового пересчёта; кэш сбрасывается
+            //    только при повороте самого объекта.
             if (checkShouldUseOuterOb(obj)) {
                 CCRect baseRect = obj->getObjectRect();
                 CCPoint obbCorners[4];
@@ -1413,92 +1410,6 @@ namespace {
                     obbCorners[1] = ccp(baseRect.getMaxX(), baseRect.getMinY());
                     obbCorners[2] = ccp(baseRect.getMaxX(), baseRect.getMaxY());
                     obbCorners[3] = ccp(baseRect.getMinX(), baseRect.getMaxY());
-                }
-
-                if (kind == ObjKind::Hazard && player) {
-                    // AABB-область: rect объекта (не повёрнут) + бокс игрока —
-                    // именно это GD проверяет первым шагом в checkCollisions.
-                    CCPoint regionA[4] = {
-                        ccp(baseRect.getMinX() - exHW, baseRect.getMinY() - exHH),
-                        ccp(baseRect.getMaxX() + exHW, baseRect.getMinY() - exHH),
-                        ccp(baseRect.getMaxX() + exHW, baseRect.getMaxY() + exHH),
-                        ccp(baseRect.getMinX() - exHW, baseRect.getMaxY() + exHH)
-                    };
-
-                    // OBB-область: OBB объекта + реальный OBB игрока (тот же
-                    // вызов player->getOrientedBox(), что и в checkCollisions).
-                    // Офсеты углов OBB игрока берутся относительно его центра.
-                    CCPoint playerObb[4];
-                    if (!tryGetObjectOBBCorners(player, playerObb)) {
-                        auto pf = player->getObjectRect();
-                        playerObb[0] = ccp(pf.getMinX(), pf.getMinY());
-                        playerObb[1] = ccp(pf.getMaxX(), pf.getMinY());
-                        playerObb[2] = ccp(pf.getMaxX(), pf.getMaxY());
-                        playerObb[3] = ccp(pf.getMinX(), pf.getMaxY());
-                    }
-                    auto pr = player->getObjectRect();
-                    float pcx = pr.getMidX();
-                    float pcy = pr.getMidY();
-
-                    CCPoint sums[16];
-                    int n = 0;
-                    for (int i = 0; i < 4; i++) {
-                        for (int j = 0; j < 4; j++) {
-                            sums[n++] = ccp(obbCorners[i].x + playerObb[j].x - pcx,
-                                            obbCorners[i].y + playerObb[j].y - pcy);
-                        }
-                    }
-                    CCPoint regionB[64];
-                    int nB = convexHull(sums, n, regionB);
-
-                    if (nB >= 3) {
-                        CCPoint zone[64];
-                        int nZone = clipConvex(regionA, 4, regionB, nB, zone);
-                        if (nZone >= 3) {
-                            CCPoint fillPoly[64];
-                            bool haveFill = false;
-                            if (doOut) {
-                                haveFill = insetConvexPolygon<64>(zone, nZone, ow, fillPoly);
-                                pushConvexFan(outBuf, zone, nZone, outCol);
-                            }
-                            if (!haveFill) {
-                                for (int i = 0; i < nZone; i++) fillPoly[i] = zone[i];
-                            }
-                            pushConvexFan(fillBuf, fillPoly, nZone, fillCol);
-                            captureHotRecordPoly(e, zone, nZone);
-                        }
-                    }
-                    return;
-                }
-
-                // Повёрнутые блоки / интерактив: OBB + бокс игрока (краш
-                // блока — по внутреннему боксу; GD для повёрнутых объектов
-                // проверяет OBB, поэтому основание — OBB объекта).
-                if (kind == ObjKind::Solid) {
-                    // Полосная окраска: грань с нормалью ВВЕРХ (n.y > 0.5) —
-                    // проходимая (синяя), остальные — "врезание" (красные).
-                    // Поворот блока меняет нормали граней, и какая грань
-                    // красная/синяя пересчитывается автоматически (кэш
-                    // сбрасывается по отпечатку поворота). Волна: весь блок
-                    // летален — все грани красные.
-                    CCPoint solidHull[64];
-                    int nSolidHull = 0;
-                    {
-                        std::vector<ColorVert> tmp;
-                        emitBoxMinkowski(tmp, obbCorners, 4, exHW, exHH, fillCol, solidHull, &nSolidHull);
-                    }
-                    if (nSolidHull >= 3) {
-                        float bandW = doOut ? ow : std::min(3.f, std::min(exHW, exHH) * 0.6f);
-                        bool wave = st.isWave;
-                        emitSideBands(fillBuf, solidHull, nSolidHull, ccp(0.f, 1.f), bandW,
-                            wave ? pal.lethal : pal.walk, pal.lethal);
-                        ccColor4B fillC = wave
-                            ? ccColor4B{ pal.lethal.r, pal.lethal.g, pal.lethal.b, fillCol.a }
-                            : fillCol;
-                        pushConvexFan(fillBuf, solidHull, nSolidHull, fillC);
-                    }
-                    captureHotRecordPoly(e, solidHull, nSolidHull);
-                    return;
                 }
 
                 CCPoint solidHull[64];
@@ -1532,36 +1443,6 @@ namespace {
             //    rect, которым GD коллидирует (включая swap w/h для
             //    поворотов на 90°/270° через m_isRotationAligned).
             CCRect rect = obj->getObjectRect();
-
-            // Блок (осевой): полосная окраска сторон. Верхняя грань — по
-            // ней можно идти/приземлиться (синяя), борта и низ — в них
-            // врезаешься (красные). Для волны все грани летальны, и блок
-            // целиком красный. Полосы добавляются ПЕРЕД заливкой: стенсил-
-            // дедуп не даст заливке перекрасить их, а дубли блоков друг на
-            // друге и пересекающиеся зоны дадут ровный цвет без пересвета.
-            if (kind == ObjKind::Solid) {
-                float x0 = rect.getMinX() - exHW;
-                float x1 = rect.getMaxX() + exHW;
-                float y0 = rect.getMinY() - exHH;
-                float y1 = rect.getMaxY() + exHH;
-                bool wave = st.isWave;
-                float bandW = doOut ? ow : std::min(3.f, std::min(exHW, exHH) * 0.6f);
-                ccColor4B walkC = wave ? pal.lethal : pal.walk;
-                pushQuad(fillBuf, x0, y1 - bandW, x1, y1, walkC);                      // верх — идти
-                pushQuad(fillBuf, x0, y0, x1, y0 + bandW, pal.lethal);                 // низ
-                pushQuad(fillBuf, x0, y0 + bandW, x0 + bandW, y1 - bandW, pal.lethal); // левый борт
-                pushQuad(fillBuf, x1 - bandW, y0 + bandW, x1, y1 - bandW, pal.lethal); // правый борт
-                ccColor4B fillC = wave
-                    ? ccColor4B{ pal.lethal.r, pal.lethal.g, pal.lethal.b, fillCol.a }
-                    : fillCol;
-                pushQuad(fillBuf, x0, y0, x1, y1, fillC);
-                CCPoint zoneQuad[4] = {
-                    ccp(x0, y0), ccp(x1, y0), ccp(x1, y1), ccp(x0, y1)
-                };
-                captureHotRecordPoly(e, zoneQuad, 4);
-                return;
-            }
-
             float fillHW = std::max(0.f, exHW - ow);
             float fillHH = std::max(0.f, exHH - ow);
             CCPoint zoneQuad[4] = {
@@ -1623,6 +1504,40 @@ namespace {
         // Кэш-обёртка: сравниваем отпечаток, при попадании копируем готовую
         // геометрию, при промахе пересчитываем. Проверка "точка внутри зоны"
         // и "тепло" выполняются по кэш-записи каждый кадр (они дешёвые).
+        // ИСПРАВЛЕНО (лаги/растяжение): bypass-ветка для повёрнутых опасностей
+        // удалена — ни одна зона больше не зависит от поворота игрока, всё
+        // кэшируется по отпечатку самого объекта.
+
+        // Д-блоки волны: пометить каждый видимый блок/слоуп, чей РЕАЛЬНЫЙ
+        // хитбокс (с учётом поворота/флипов) пересекается с хитбоксом
+        // другого блока/слоупа с положительной площадью. Простое касание
+        // рёбрами (платформа из соседних блоков) — НЕ д-блок. Помечаются
+        // ОБА объекта пары: волна скользит по всей стопке. Пары ищутся
+        // только среди видимых объектов с AABB-предфильтром и SAT-тестом —
+        // это доли миллисекунды даже на плотном экране блоков.
+        void rebuildStackedSet() {
+            m_stackedSet.clear();
+            int const k = static_cast<int>(m_waveSolids.size());
+            if (k < 2) return;
+            CCPoint pa[8];
+            CCPoint pb[8];
+            for (int i = 0; i < k; i++) {
+                WaveSolidItem const& A = m_waveSolids[static_cast<size_t>(i)];
+                for (int j = i + 1; j < k; j++) {
+                    WaveSolidItem const& B = m_waveSolids[static_cast<size_t>(j)];
+                    float ox = std::min(A.x1, B.x1) - std::max(A.x0, B.x0);
+                    float oy = std::min(A.y1, B.y1) - std::max(A.y0, B.y0);
+                    if (ox <= 0.5f || oy <= 0.5f) continue;
+                    int na = zoneShapePoly(A.obj, A.kind, pa);
+                    int nb = zoneShapePoly(B.obj, B.kind, pb);
+                    if (na >= 3 && nb >= 3 && convexPolysOverlap(pa, na, pb, nb)) {
+                        m_stackedSet.insert(A.obj);
+                        m_stackedSet.insert(B.obj);
+                    }
+                }
+            }
+        }
+
         void emitCached(
             GameObject* obj,
             ObjKind kind,
@@ -1645,54 +1560,45 @@ namespace {
                 exHW = st.interHW;
                 exHH = st.interHH;
             }
-            // Режим волны влияет на ЦВЕТ блока (красный) и на окраску граней,
-            // поэтому входит в отпечаток: переключение режима порталом
-            // моментально перекрашивает зоны (кэш пересобирается).
+            // Режим волны и признак д-блока влияют на ЦВЕТ блока (красный /
+            // синий), поэтому входят в отпечаток: портал режима или
+            // появление/исчезновение соседа под блоком моментально
+            // перекрашивает зону (кэш пересобирается).
             bool wave = st.isWave;
+            bool stacked = wave && m_stackedSet.count(obj) != 0;
 
-            // Повёрнутые опасности: зона зависит от текущего OBB игрока —
-            // кэш не применим, считаем напрямую.
-            bool bypass = (kind == ObjKind::Hazard && checkShouldUseOuterOb(obj));
-
-            if (!bypass) {
-                auto& e = m_zoneCache[cacheKey(obj, layer)];
-                bool hit =
-                    e.kind == static_cast<int>(kind) && e.layer == static_cast<int>(layer) &&
-                    sameFp(e.x, obj->getPositionX()) && sameFp(e.y, obj->getPositionY()) &&
-                    sameFp(e.rotX, obj->getRotationX()) && sameFp(e.rotY, obj->getRotationY()) &&
-                    sameFp(e.sx, obj->getScaleX()) && sameFp(e.sy, obj->getScaleY()) &&
-                    e.fx == obj->isFlipX() && e.fy == obj->isFlipY() &&
-                    e.disabled == obj->m_isGroupDisabled && e.fixRadius == fixRadius &&
-                    e.wave == wave &&
-                    e.cfgVer == static_cast<uint32_t>(m_cfg.version) &&
-                    std::abs(e.exHW - exHW) < 0.01f && std::abs(e.exHH - exHH) < 0.01f;
-                if (!hit) {
-                    resetEntry(e);
-                    e.rotX = obj->getRotationX();
-                    e.rotY = obj->getRotationY();
-                    e.sx = obj->getScaleX();
-                    e.sy = obj->getScaleY();
-                    e.fx = obj->isFlipX();
-                    e.fy = obj->isFlipY();
-                    e.disabled = obj->m_isGroupDisabled;
-                    e.fixRadius = fixRadius;
-                    e.wave = wave;
-                    e.exHW = exHW;
-                    e.exHH = exHH;
-                    e.kind = static_cast<int>(kind);
-                    e.layer = static_cast<int>(layer);
-                    e.cfgVer = static_cast<uint32_t>(m_cfg.version);
-                    computeObjectZone(obj, kind, layer, st, player, fixRadius, pal, e);
-                }
-                e.lastFrame = m_frameNo;
-                copyCachedZone(e, obj, kind, layer, dot);
-                return;
+            auto& e = m_zoneCache[cacheKey(obj, layer)];
+            bool hit =
+                e.kind == static_cast<int>(kind) && e.layer == static_cast<int>(layer) &&
+                sameFp(e.x, obj->getPositionX()) && sameFp(e.y, obj->getPositionY()) &&
+                sameFp(e.rotX, obj->getRotationX()) && sameFp(e.rotY, obj->getRotationY()) &&
+                sameFp(e.sx, obj->getScaleX()) && sameFp(e.sy, obj->getScaleY()) &&
+                e.fx == obj->isFlipX() && e.fy == obj->isFlipY() &&
+                e.disabled == obj->m_isGroupDisabled && e.fixRadius == fixRadius &&
+                e.wave == wave && e.stacked == stacked &&
+                e.cfgVer == static_cast<uint32_t>(m_cfg.version) &&
+                std::abs(e.exHW - exHW) < 0.01f && std::abs(e.exHH - exHH) < 0.01f;
+            if (!hit) {
+                resetEntry(e);
+                e.rotX = obj->getRotationX();
+                e.rotY = obj->getRotationY();
+                e.sx = obj->getScaleX();
+                e.sy = obj->getScaleY();
+                e.fx = obj->isFlipX();
+                e.fy = obj->isFlipY();
+                e.disabled = obj->m_isGroupDisabled;
+                e.fixRadius = fixRadius;
+                e.wave = wave;
+                e.stacked = stacked;
+                e.exHW = exHW;
+                e.exHH = exHH;
+                e.kind = static_cast<int>(kind);
+                e.layer = static_cast<int>(layer);
+                e.cfgVer = static_cast<uint32_t>(m_cfg.version);
+                computeObjectZone(obj, kind, layer, st, player, fixRadius, pal, e);
             }
-
-            resetEntry(m_scratch);
-            m_scratch.lastFrame = m_frameNo;
-            computeObjectZone(obj, kind, layer, st, player, fixRadius, pal, m_scratch);
-            copyCachedZone(m_scratch, obj, kind, layer, dot);
+            e.lastFrame = m_frameNo;
+            copyCachedZone(e, obj, kind, layer, dot);
         }
 
         // Копирование кэш-записи в буферы кадра + "тепло" + подсветка.
@@ -2055,6 +1961,13 @@ namespace {
 
             bool fixRadius = checkFixRadiusCollision(m_gameLayer);
 
+            // Волна активна хотя бы у одного игрока? Тогда блоки/слоупы
+            // собираются в список и окрашиваются ПОСЛЕ общего цикла —
+            // красные / синие (д-блоки) со строго гарантированным порядком.
+            bool waveActive = m_p1State.isWave || (hasDual && m_p2State.isWave);
+            m_waveSolids.clear();
+            m_stackedSet.clear();
+
             // Кэш статических зон: счётчик кадра + периодическая сборка.
             m_frameNo++;
             if ((m_frameNo & 511) == 0) gcCache();
@@ -2118,6 +2031,20 @@ namespace {
 
                         case ObjKind::Solid:
                         case ObjKind::SlopeSolid:
+                            if (waveActive) {
+                                // Волна: блок собирается в список; окраска
+                                // (красный / синий д-блок) решается после
+                                // общего цикла — с гарантированным порядком
+                                // «синие раньше красных», чтобы наложения
+                                // зон оставались синими.
+                                auto rr = obj->getObjectRect();
+                                m_waveSolids.push_back(WaveSolidItem{
+                                    obj, kind,
+                                    rr.getMinX(), rr.getMinY(),
+                                    rr.getMaxX(), rr.getMaxY()
+                                });
+                                break;
+                            }
                             emitCached(
                                 obj, kind, LayerSolidP1,
                                 m_p1State, m_gameLayer->m_player1, fixRadius,
@@ -2159,6 +2086,33 @@ namespace {
                         default:
                             break;
                     }
+                }
+            }
+
+            // Отложенная окраска блоков при активной волне. Сначала д-блоки
+            // (синие), затем одиночные блоки (красные): стенсил-дедуп
+            // («каждый пиксель красится ровно один раз за слой») оставляет
+            // в местах наложения зон именно синий цвет — там, где стоят
+            // д-блоки, волна скользит.
+            if (!m_waveSolids.empty()) {
+                rebuildStackedSet();
+                auto emitWaveSolids = [&](
+                    PlayerMorphState const& st, PlayerObject* pl,
+                    ZonePalette const& pal, CCPoint dt, bool dd
+                ) {
+                    for (int pass = 0; pass < 2; pass++) {
+                        for (WaveSolidItem const& it : m_waveSolids) {
+                            if (totalZoneVerts() > kMaxZoneVerts) return;
+                            bool stk = m_stackedSet.count(it.obj) != 0;
+                            if ((pass == 0) != stk) continue;
+                            emitCached(it.obj, it.kind, LayerSolidP1,
+                                st, pl, fixRadius, dt, dd, pal);
+                        }
+                    }
+                };
+                emitWaveSolids(m_p1State, m_gameLayer->m_player1, solPal1, dot1, dead1);
+                if (asymSolid) {
+                    emitWaveSolids(m_p2State, m_gameLayer->m_player2, solPal2, dot2, dead2);
                 }
             }
 

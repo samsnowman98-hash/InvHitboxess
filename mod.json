@@ -9,12 +9,46 @@
   "name": "Inversive Hitbox",
   "version": "v1.0.0",
   "developer": "YourName",
-  "description": "Shows only the player's center dots and the red zone where the center would cause death.",
+  "description": "Shows only the player's center dot and the unified red zone where the center would cause death.",
   "settings": {
-    "enabled": { "type": "bool", "name": "Включить", "default": true },
-    "zone-opacity": { "type": "int", "name": "Прозрачность красной зоны", "default": 90, "min": 0, "max": 255, "control": { "slider": true } },
-    "dot-size": { "type": "float", "name": "Размер точки", "default": 1.2, "min": 0.3, "max": 5.0 },
-    "extra-margin": { "type": "float", "name": "Запас за экраном (юниты)", "default": 120.0, "min": 0.0, "max": 600.0 },
-    "hide-player": { "type": "bool", "name": "Скрывать иконку игрока", "default": true }
+    "enabled": {
+      "type": "bool",
+      "name": "Enable Mod",
+      "description": "Toggle inversive hitbox rendering.",
+      "default": true
+    },
+    "zone-opacity": {
+      "type": "int",
+      "name": "Zone Opacity",
+      "description": "Transparency of the red death zone (0 - 255).",
+      "default": 90,
+      "min": 0,
+      "max": 255,
+      "control": {
+        "slider": true
+      }
+    },
+    "dot-size": {
+      "type": "float",
+      "name": "Dot Size",
+      "description": "Radius of the player center dot.",
+      "default": 1.2,
+      "min": 0.3,
+      "max": 5.0
+    },
+    "extra-margin": {
+      "type": "float",
+      "name": "Offscreen Margin",
+      "description": "Extra distance outside the screen to render zones (in units).",
+      "default": 120.0,
+      "min": 0.0,
+      "max": 600.0
+    },
+    "hide-player": {
+      "type": "bool",
+      "name": "Hide Player Icon",
+      "description": "Hide the player sprite when the mod is enabled.",
+      "default": true
+    }
   }
 }

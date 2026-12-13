@@ -23,10 +23,13 @@
 //    OBB строится из ХИТБОКСНЫХ размеров (m_width/m_height) — берем углы
 //    прямо из OBB2D::m_corners.
 // 5. Смерть от блока (краш) определяется ВНУТРЕННИМ хитбоксом игрока (~0.3x
-//    внешнего); волна умирает от ЛЮБОГО касания блока — у неё внешний бокс.
-//    Для волны блоки красятся КРАСНЫМ, кроме д-блоков (блоков, поставленных
-//    ПОВЕРХ других блоков/слоупов): по ним волна скользит — они СИНИЕ.
-//    Остальные режимы — обычная литая зона цвета блока, без окраски.
+//    внешнего) у ВСЕХ режимов, включая волну: она умирает, когда внутренний
+//    бокс касается блока/слоупа; там, где внешний бокс лишь задевает, волна
+//    пролетает (зона не рисуется). Для волны блоки красятся КРАСНЫМ, кроме
+//    д-блоков (блоков, поставленных ПОВЕРХ других блоков/слоупов): по ним
+//    волна скользит — они СИНИЕ. У паука коллизия при телепорте — по
+//    внутреннему боксу, поэтому его зоны "где точка может пролететь" тоже
+//    строятся по внутреннему. Остальные режимы — литая зона без окраски.
 // 6. Слоупы: угол наклона = atan(h/w) (GameObject::getSlopeAngle), т.е.
 //    хитбокс слоупа — диагональ ПОЛОВИНЫ его rect. Катание по слоупу
 //    коллидирует внешним боксом: центр игрока едет ровно ПО ГРАНИЦЕ
@@ -860,9 +863,13 @@ namespace {
         float hazardHW = 15.f, hazardHH = 15.f;
         float solidHW  = 4.5f, solidHH  = 4.5f;
         float interHW  = 15.f, interHH  = 15.f;
-        // Волна (m_isDart): для неё блоки и слоупы летальны целиком —
-        // зоны блоков красятся красным, все грани считаются "врезанием".
+        // Волна (m_isDart): умирает от блока/слоупа по ВНУТРЕННЕМУ хитбоксу
+        // смерти (как все режимы) — там, где внешний бокс лишь задевает
+        // блок, она пролетает. Блоки для неё красные, д-блоки — синие.
         bool isWave = false;
+        // Паук (m_isSpider): при телепорте коллизию проверяет внутренний
+        // хитбокс — зоны "где точка может пролететь" считаются по нему.
+        bool isSpider = false;
 
         float trailClock = 0.f;
         std::vector<TrailSample> trail;
@@ -871,6 +878,7 @@ namespace {
         void reset() {
             initialized = false;
             isWave = false;
+            isSpider = false;
             trailClock = 0.f;
             trail.clear();
             trailHead = 0;
@@ -890,6 +898,7 @@ namespace {
             float vSize = (p->m_vehicleSize > 0.05f) ? p->m_vehicleSize : 1.f;
             auto pr = p->getObjectRect();
             isWave = p->m_isDart;
+            isSpider = p->m_isSpider;
 
             // Внешний бокс игрока: именно с ним GD проверяет смерть от
             // опасностей и активацию объектов. Фоллбэк — только на случай
@@ -903,10 +912,13 @@ namespace {
             // волны не совпадали с реальной смертью.
             float targetHazHW = outerHW;
             float targetHazHH = outerHH;
-            // Блоки: краш определяется ВНУТРЕННИМ хитбоксом (~0.3x внешнего);
-            // волна умирает от любого касания блока — у неё внешний бокс.
-            float targetSolidHW = p->m_isDart ? outerHW : (outerHW * 0.3f);
-            float targetSolidHH = p->m_isDart ? outerHH : (outerHH * 0.3f);
+            // Блоки: краш определяется ВНУТРЕННИМ хитбоксом (~0.3x внешнего)
+            // у ВСЕХ режимов — и у волны тоже: она умирает, когда внутренний
+            // бокс касается блока/слоупа, а там, где внешний бокс лишь
+            // задевает, пролетает (зона не рисуется). Прежняя модель "волна
+            // умирает от любого касания внешним боксом" завышала зону смерти.
+            float targetSolidHW = outerHW * 0.3f;
+            float targetSolidHH = outerHH * 0.3f;
             // Интерактив (орбы, пады, порталы): внешний бокс (активация).
             float targetInterHW = outerHW;
             float targetInterHH = outerHH;
@@ -974,6 +986,11 @@ namespace {
         std::array<std::vector<ColorVert>, LayerCount> m_fillVerts;
         std::array<std::vector<ColorVert>, LayerCount> m_outlineVerts;
         std::vector<ColorVert> m_fgVerts;
+        // Скретчи ленты трейла (переиспользуются между кадрами, clear()
+        // сохраняет capacity — без аллокаций в кадре): нормали сегментов и
+        // пер-точечные miter-смещения.
+        std::vector<CCPoint> m_trailSegN;
+        std::vector<CCPoint> m_trailOff;
 
         // Подсветка "горячих" зон (точка игрока внутри зоны — смерть или
         // тревога о неточности) и данные для CSV-лога смертей.
@@ -1287,13 +1304,19 @@ namespace {
             bool doOut = m_cfg.zoneOutline && m_cfg.outlineOpacity > 0 && m_cfg.outlineWidth > 0.01f;
 
             bool isSlope = (kind == ObjKind::SlopeHazard || kind == ObjKind::SlopeSolid);
-            // Слоупы обоих видов коллидируют ВНЕШНИМ боксом (катание по
-            // наклонной и краш в стену): центр игрока при катании едет ровно
-            // по границе "треугольник + внешний бокс" (support бокса по
-            // нормали совпадает с дистанцией катания). Блоки — внутренний.
+            // Слоупы обоих видов для обычных режимов коллидируют ВНЕШНИМ
+            // боксом (катание по наклонной и краш в стену): центр игрока при
+            // катании едет ровно по границе "треугольник + внешний бокс".
+            // Блоки — внутренний. ИСКЛЮЧЕНИЯ (всё по внутреннему боксу):
+            //  - волна: умирает от блока/слоупа по хитбоксу смерти (~0.3x);
+            //  - паук: при телепорте коллизию проверяет внутренний хитбокс.
             float exHW = st.hazardHW;
             float exHH = st.hazardHH;
             if (kind == ObjKind::Solid) {
+                exHW = st.solidHW;
+                exHH = st.solidHH;
+            }
+            if (kind == ObjKind::SlopeSolid && (st.isWave || st.isSpider)) {
                 exHW = st.solidHW;
                 exHH = st.solidHH;
             }
@@ -1307,10 +1330,9 @@ namespace {
             float ow = doOut ? std::min(m_cfg.outlineWidth, std::min(exHW, exHH) * 0.45f) : 0.f;
 
             // 1. Слоупы: треугольник (диагональ полупрямоугольника, угол =
-            //    atan(h/w) как в GD) плюс бокс игрока. Катание по слоупу
-            //    коллидирует внешним боксом, и центр игрока едет ровно по
-            //    границе этой зоны — ИСПРАВЛЕНО: раньше брали внутренний
-            //    бокс (0.3x), и точка умирала на слоупе ВНЕ зоны.
+            //    atan(h/w) как в GD) плюс бокс игрока (для обычных режимов —
+            //    внешний: катание по слоупу, центр едет ровно по границе
+            //    зоны; для волны и паука — внутренний, см. выбор exHW выше).
             if (isSlope) {
                 CCPoint tri[3];
                 getSlopeTriangle(obj, tri);
@@ -1728,10 +1750,26 @@ namespace {
             }
         }
 
+        // Авто-контрастный цвет внутренней точки/ленты: на светлом цвете
+        // игрока — тёмная сердцевина, на тёмном — белая.
+        ccColor3B innerContrastColor(ccColor3B c) const {
+            int luma = (c.r * 299 + c.g * 587 + c.b * 114) / 1000;
+            return (luma > 110) ? ccColor3B{ 15, 15, 20 } : ccColor3B{ 255, 255, 255 };
+        }
+
+        // Плавная лента трейла. Стыки сегментов соединяются "усом" (miter):
+        // смещение считается ПЕР-ТОЧЕЧНО, соседние квад-сегменты делят общее
+        // ребро — лента непрерывна, без клиньев-разрывов на поворотах и без
+        // двойного блендинга в стыках. Телепорты (breakBefore) тоже рисуются
+        // прямой лентой — как родной луч телепорта паука; при рестарте трейл
+        // очищается (onResetLevel), так что сквозных артефактов не будет.
+        // baseAlpha — базовая непрозрачность (внешняя лента мягкая, внутренняя
+        // плотная); ширина и альфа по-прежнему затухают с возрастом точки.
         void emitTrailRibbon(
             PlayerMorphState const& st,
             ccColor3B color,
             float thickness,
+            float baseAlpha,
             bool unlimited,
             CCRect const& view
         ) {
@@ -1743,11 +1781,68 @@ namespace {
             float vMinY = view.getMinY();
             float vMaxY = view.getMaxY();
 
-            for (size_t i = st.trailHead; i + 1 < st.trail.size(); i++) {
+            size_t first = st.trailHead;
+            size_t last  = st.trail.size() - 1;
+            size_t count = last - first + 1;
+
+            // Проход 1: нормали сегментов.
+            m_trailSegN.clear();
+            m_trailSegN.resize(count);
+            for (size_t k = 0; k + 1 < count; ++k) {
+                CCPoint a = st.trail[first + k].pos;
+                CCPoint b = st.trail[first + k + 1].pos;
+                float dx = b.x - a.x;
+                float dy = b.y - a.y;
+                float len = std::sqrt(dx * dx + dy * dy);
+                m_trailSegN[k] = (len > 0.001f)
+                    ? CCPoint{ -dy / len, dx / len }
+                    : CCPoint{ 0.f, 0.f };
+            }
+
+            // Проход 2: пер-точечные усы. Для точки i ус — нормаль соседних
+            // сегментов с длиной w / cos(угла); зажим 0.35 не даёт усу улететь
+            // на острых разворотах. Хвост затухает и по ширине, и по альфе.
+            m_trailOff.clear();
+            m_trailOff.resize(count);
+            for (size_t k = 0; k < count; ++k) {
+                float t = 1.f;
+                if (!unlimited) {
+                    t = std::clamp(1.f - (st.trailClock - st.trail[first + k].time) / m_cfg.trailLength, 0.f, 1.f);
+                }
+                float w = unlimited ? thickness : (thickness * (0.35f + 0.65f * t));
+                if (t <= 0.f) w = 0.f;
+
+                bool hasA = (k + 1 < count) &&
+                    (std::abs(m_trailSegN[k].x) + std::abs(m_trailSegN[k].y) > 0.001f);
+                bool hasB = (k > 0) &&
+                    (std::abs(m_trailSegN[k - 1].x) + std::abs(m_trailSegN[k - 1].y) > 0.001f);
+
+                CCPoint off;
+                if (hasA && hasB) {
+                    CCPoint m = { m_trailSegN[k].x + m_trailSegN[k - 1].x,
+                                  m_trailSegN[k].y + m_trailSegN[k - 1].y };
+                    float mlen = std::sqrt(m.x * m.x + m.y * m.y);
+                    if (mlen < 0.001f) {
+                        // Разворот на 180° — зажимаем на ширину ленты.
+                        off = { m_trailSegN[k].x * w, m_trailSegN[k].y * w };
+                    } else {
+                        m = { m.x / mlen, m.y / mlen };
+                        float d = m.x * m_trailSegN[k].x + m.y * m_trailSegN[k].y;
+                        if (d < 0.35f) d = 0.35f;
+                        off = { m.x * (w / d), m.y * (w / d) };
+                    }
+                } else {
+                    CCPoint n = hasA ? m_trailSegN[k] : m_trailSegN[k ? k - 1 : 0];
+                    off = { n.x * w, n.y * w };
+                }
+                m_trailOff[k] = off;
+            }
+
+            // Проход 3: квад-сегменты с общими рёбрами (непрерывная лента).
+            for (size_t k = 0; k + 1 < count; ++k) {
+                size_t i = first + k;
                 auto const& s1 = st.trail[i];
                 auto const& s2 = st.trail[i + 1];
-                if (s2.breakBefore) continue;
-
                 CCPoint p1 = s1.pos;
                 CCPoint p2 = s2.pos;
 
@@ -1759,33 +1854,23 @@ namespace {
                 float t1 = 1.f;
                 float t2 = 1.f;
                 if (!unlimited) {
-                    float age1 = st.trailClock - s1.time;
-                    float age2 = st.trailClock - s2.time;
-                    t1 = std::clamp(1.f - age1 / m_cfg.trailLength, 0.f, 1.f);
-                    t2 = std::clamp(1.f - age2 / m_cfg.trailLength, 0.f, 1.f);
+                    t1 = std::clamp(1.f - (st.trailClock - s1.time) / m_cfg.trailLength, 0.f, 1.f);
+                    t2 = std::clamp(1.f - (st.trailClock - s2.time) / m_cfg.trailLength, 0.f, 1.f);
                     if (t1 <= 0.f && t2 <= 0.f) continue;
                 }
 
-                float dx = p2.x - p1.x;
-                float dy = p2.y - p1.y;
-                float len = std::sqrt(dx * dx + dy * dy);
-                if (len < 0.001f) continue;
+                ccColor4B c1 = { color.r, color.g, color.b, static_cast<GLubyte>(baseAlpha * t1) };
+                ccColor4B c2 = { color.r, color.g, color.b, static_cast<GLubyte>(baseAlpha * t2) };
 
-                float nx = -dy / len;
-                float ny =  dx / len;
-                float w1 = unlimited ? thickness : (thickness * (0.35f + 0.65f * t1));
-                float w2 = unlimited ? thickness : (thickness * (0.35f + 0.65f * t2));
+                CCPoint o1 = m_trailOff[k];
+                CCPoint o2 = m_trailOff[k + 1];
 
-                ccColor4B c1 = { color.r, color.g, color.b, static_cast<GLubyte>(195.f * t1) };
-                ccColor4B c2 = { color.r, color.g, color.b, static_cast<GLubyte>(195.f * t2) };
-
-                ColorVert v1a = { p1.x + nx * w1, p1.y + ny * w1, c1.r, c1.g, c1.b, c1.a };
-                ColorVert v1b = { p1.x - nx * w1, p1.y - ny * w1, c1.r, c1.g, c1.b, c1.a };
-                ColorVert v2a = { p2.x + nx * w2, p2.y + ny * w2, c2.r, c2.g, c2.b, c2.a };
-                ColorVert v2b = { p2.x - nx * w2, p2.y - ny * w2, c2.r, c2.g, c2.b, c2.a };
-
-                m_fgVerts.push_back(v1a); m_fgVerts.push_back(v1b); m_fgVerts.push_back(v2a);
-                m_fgVerts.push_back(v1b); m_fgVerts.push_back(v2b); m_fgVerts.push_back(v2a);
+                m_fgVerts.push_back({ p1.x + o1.x, p1.y + o1.y, c1.r, c1.g, c1.b, c1.a });
+                m_fgVerts.push_back({ p1.x - o1.x, p1.y - o1.y, c1.r, c1.g, c1.b, c1.a });
+                m_fgVerts.push_back({ p2.x + o2.x, p2.y + o2.y, c2.r, c2.g, c2.b, c2.a });
+                m_fgVerts.push_back({ p1.x - o1.x, p1.y - o1.y, c1.r, c1.g, c1.b, c1.a });
+                m_fgVerts.push_back({ p2.x - o2.x, p2.y - o2.y, c2.r, c2.g, c2.b, c2.a });
+                m_fgVerts.push_back({ p2.x + o2.x, p2.y + o2.y, c2.r, c2.g, c2.b, c2.a });
             }
         }
 
@@ -1805,10 +1890,8 @@ namespace {
             float haloR  = outerR + (0.35f * boost);
             float innerR = std::max(0.25f * boost, outerR * m_cfg.pinpointRatio);
 
-            int luma = (outerColor.r * 299 + outerColor.g * 587 + outerColor.b * 114) / 1000;
-            ccColor4B innerCol = (luma > 110)
-                ? ccColor4B{ 15, 15, 20, 255 }
-                : ccColor4B{ 255, 255, 255, 255 };
+            ccColor3B ic = innerContrastColor(outerColor);
+            ccColor4B innerCol = { ic.r, ic.g, ic.b, 255 };
 
             emitFilledCircle(m_fgVerts, center, haloR, ccColor4B{ 0, 0, 0, 175 });
             emitFilledCircle(m_fgVerts, center, outerR, ccColor4B{ outerColor.r, outerColor.g, outerColor.b, 255 });
@@ -2125,10 +2208,19 @@ namespace {
             }
 
             if (m_cfg.showTrail) {
-                float trailWidth = std::max(0.35f, m_cfg.dotSize * 0.35f);
-                emitTrailRibbon(m_p1State, m_cfg.p1DotColor, trailWidth, isEditor, view);
+                // Две ленты на игрока: внешняя — под большую точку (цвет
+                // точки, мягкая), внутренняя — под маленькую сердцевину
+                // (авто-контраст, плотная). По зазору между лентами видно,
+                // насколько тесно прошёл игрок: там, где внутренняя лента
+                // прижата к зоне смерти, а внешняя её задевает — проход был
+                // "фрейм-перфект".
+                float bigW   = std::max(0.35f, m_cfg.dotSize);
+                float innerW = std::max(0.20f, m_cfg.dotSize * m_cfg.pinpointRatio);
+                emitTrailRibbon(m_p1State, m_cfg.p1DotColor, bigW, 140.f, isEditor, view);
+                emitTrailRibbon(m_p1State, innerContrastColor(m_cfg.p1DotColor), innerW, 235.f, isEditor, view);
                 if (hasDual || (isEditMode && m_p2State.trail.size() > m_p2State.trailHead + 1)) {
-                    emitTrailRibbon(m_p2State, m_cfg.p2DotColor, trailWidth, isEditor, view);
+                    emitTrailRibbon(m_p2State, m_cfg.p2DotColor, bigW, 140.f, isEditor, view);
+                    emitTrailRibbon(m_p2State, innerContrastColor(m_cfg.p2DotColor), innerW, 235.f, isEditor, view);
                 }
             }
 

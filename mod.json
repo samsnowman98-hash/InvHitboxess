@@ -5,10 +5,10 @@
     "android": "2.2091",
     "mac": "2.2091"
   },
-  "id": "yourname.inversive-hitbox",
-  "name": "Inversive Hitbox",
+  "id": "ferm.full-hitboxes",
+  "name": "Full Hitoxes",
   "version": "v1.1.0",
-  "developer": "YourName",
+  "developer": "Ferm",
   "description": "Seamless Minkowski hitbox zones by category, pinpoint player center dot, smooth size morphing, trail, and live editor support.",
   "settings": {
     "enabled": {

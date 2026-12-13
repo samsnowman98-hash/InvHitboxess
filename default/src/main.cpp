@@ -1,117 +1,191 @@
-{%- if comments -%}
-/**
- * Include the Geode headers.
- */
-{% endif -%}
 #include <Geode/Geode.hpp>
-{% if comments %}
-/**
- * Brings cocos2d and all Geode namespaces to the current scope.
- */
-{%- endif %}
+#include <Geode/modify/PlayLayer.hpp>
+#include <Geode/modify/GJBaseGameLayer.hpp>
+#include <Geode/modify/PlayerObject.hpp>
+
 using namespace geode::prelude;
-{% if comments %}
-/**
- * `$modify` lets you extend and modify GD's classes.
- * To hook a function in Geode, simply $modify the class
- * and write a new function definition with the signature of
- * the function you want to hook.
- *
- * Here we use the overloaded `$modify` macro to set our own class name,
- * so that we can use it for button callbacks.
- *
- * Notice the header being included, you *must* include the header for
- * the class you are modifying, or you will get a compile error.
- *
- * Another way you could do this is like this:
- *
- * struct MyMenuLayer : Modify<MyMenuLayer, MenuLayer> {};
- */
-{%- endif %}
-#include <Geode/modify/MenuLayer.hpp>
-class $modify(MyMenuLayer, MenuLayer) {
-{%- if comments %}
-	/**
-	 * Typically classes in GD are initialized using the `init` function, (though not always!),
-	 * so here we use it to add our own button to the bottom menu.
-	 *
-	 * Note that for all hooks, your signature has to *match exactly*,
-	 * `void init()` would not place a hook!
-	*/
-{%- endif %}
-	bool init() {
-{%- if comments %}
-		/**
-		 * We call the original init function so that the
-		 * original class is properly initialized.
-		 */
-{%- endif %}
-		if (!MenuLayer::init()) {
-			return false;
-		}
-{% if comments %}
-		/**
-		 * You can use methods from the `geode::log` namespace to log messages to the console,
-		 * being useful for debugging and such. See this page for more info about logging:
-		 * https://docs.geode-sdk.org/tutorials/logging
-		*/
-{%- endif %}
-		log::debug("Hello from my MenuLayer::init hook! This layer has {} children.", this->getChildrenCount());
-{% if comments %}
-		/**
-		 * See this page for more info about buttons
-		 * https://docs.geode-sdk.org/tutorials/buttons
-		*/
-{%- endif %}
-		auto myButton = CCMenuItemSpriteExtra::create(
-			CCSprite::createWithSpriteFrameName("GJ_likeBtn_001.png"),
-			this,
-{%- if comments %}
-			/**
-			 * Here we use the name we set earlier for our modify class.
-			*/
-{%- endif %}
-			menu_selector(MyMenuLayer::onMyButton)
-		);
-{% if comments %}
-		/**
-		 * Here we access the `bottom-menu` node by its ID, and add our button to it.
-		 * Node IDs are a Geode feature, see this page for more info about it:
-		 * https://docs.geode-sdk.org/tutorials/nodetree
-		*/
-{%- endif %}
-		auto menu = this->getChildByID("bottom-menu");
-		menu->addChild(myButton);
-{% if comments %}
-		/**
-		 * The `_spr` string literal operator just prefixes the string with
-		 * your mod id followed by a slash. This is good practice for setting your own node ids.
-		*/
-{%- endif %}
-		myButton->setID("my-button"_spr);
-{% if comments %}
-		/**
-		 * We update the layout of the menu to ensure that our button is properly placed.
-		 * This is yet another Geode feature, see this page for more info about it:
-		 * https://docs.geode-sdk.org/tutorials/layouts
-		*/
-{%- endif %}
-		menu->updateLayout();
-{% if comments %}
-		/**
-		 * We return `true` to indicate that the class was properly initialized.
-		 */
-{%- endif %}
-		return true;
-	}
-{% if comments %}
-	/**
-	 * This is the callback function for the button we created earlier.
-	 * The signature for button callbacks must always be the same,
-	 * return type `void` and taking a `CCObject*`.
-	*/
-{%- endif %}
-	void onMyButton(CCObject*) {
-		FLAlertLayer::create("Geode", "Hello from my custom mod!", "OK")->show();
-	}
+
+// ---------------------------------------------------------------------
+// Вспомогательные функции
+// ---------------------------------------------------------------------
+
+static bool isDeadly(GameObject* obj) {
+    if (!obj) return false;
+    switch (obj->m_objectType) {
+        case GameObjectType::Hazard:
+        case GameObjectType::Solid:
+        case GameObjectType::AnimatedHazard:
+        case GameObjectType::Slope:   // уклоны упрощаются до bbox, см. примечание
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Расширяем прямоугольник объекта на половину хитбокса игрока (сумма Минковского).
+static CCRect inflate(CCRect const& r, float hw, float hh) {
+    return CCRect(
+        r.origin.x - hw,
+        r.origin.y - hh,
+        r.size.width + hw * 2.f,
+        r.size.height + hh * 2.f
+    );
+}
+
+static void addRect(CCDrawNode* node, CCRect const& r, ccColor4F color) {
+    CCPoint v[4] = {
+        { r.getMinX(), r.getMinY() },
+        { r.getMaxX(), r.getMinY() },
+        { r.getMaxX(), r.getMaxY() },
+        { r.getMinX(), r.getMaxY() }
+    };
+    node->drawPolygon(v, 4, color, 0.f, ccColor4F{0, 0, 0, 0});
+}
+
+// Для повёрнутых объектов (шипы с поворотом, пилы) берём реальные вершины
+// хитбокса и строим выпуклую оболочку, расширенную на хитбокс игрока.
+static void addRotatedZone(
+    CCDrawNode* node, GameObject* obj, float hw, float hh, ccColor4F color
+) {
+    auto rect = obj->getObjectRect();
+    float rot = obj->getRotation();
+    if (std::abs(std::fmod(rot, 90.f)) < 0.01f) {
+        addRect(node, inflate(rect, hw, hh), color);
+        return;
+    }
+
+    // Круглые объекты (пилы): круг + прямоугольник игрока ≈ скруглённый прямоугольник.
+    // Упрощение: рисуем многоугольник с 24 вершинами.
+    float cx = rect.getMidX();
+    float cy = rect.getMidY();
+    float rx = rect.size.width * 0.5f;
+    float ry = rect.size.height * 0.5f;
+    float a = rot * M_PI / 180.f;
+
+    constexpr int N = 24;
+    std::vector<CCPoint> pts;
+    pts.reserve(N * 4);
+    for (int i = 0; i < N; i++) {
+        float t = (float)i / N * 2.f * M_PI;
+        float px = std::cos(t) * rx;
+        float py = std::sin(t) * ry;
+        float rxp = px * std::cos(a) - py * std::sin(a);
+        float ryp = px * std::sin(a) + py * std::cos(a);
+        // 4 угла прямоугольника игрока вокруг каждой точки контура
+        pts.push_back({ cx + rxp - hw, cy + ryp - hh });
+        pts.push_back({ cx + rxp + hw, cy + ryp - hh });
+        pts.push_back({ cx + rxp + hw, cy + ryp + hh });
+        pts.push_back({ cx + rxp - hw, cy + ryp + hh });
+    }
+
+    // Выпуклая оболочка (алгоритм Эндрю)
+    std::sort(pts.begin(), pts.end(), [](CCPoint const& a, CCPoint const& b) {
+        return a.x < b.x || (a.x == b.x && a.y < b.y);
+    });
+    auto cross = [](CCPoint const& o, CCPoint const& a, CCPoint const& b) {
+        return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    };
+    std::vector<CCPoint> hull(pts.size() * 2);
+    size_t k = 0;
+    for (size_t i = 0; i < pts.size(); i++) {
+        while (k >= 2 && cross(hull[k - 2], hull[k - 1], pts[i]) <= 0) k--;
+        hull[k++] = pts[i];
+    }
+    for (size_t i = pts.size() - 1, t = k + 1; i > 0; i--) {
+        while (k >= t && cross(hull[k - 2], hull[k - 1], pts[i - 1]) <= 0) k--;
+        hull[k++] = pts[i - 1];
+    }
+    hull.resize(k - 1);
+    if (hull.size() >= 3) {
+        node->drawPolygon(hull.data(), hull.size(), color, 0.f, ccColor4F{0, 0, 0, 0});
+    }
+}
+
+// ---------------------------------------------------------------------
+// PlayLayer: слой для рисования
+// ---------------------------------------------------------------------
+
+class $modify(IHPlayLayer, PlayLayer) {
+    struct Fields {
+        CCDrawNode* zoneNode = nullptr;
+        CCDrawNode* dotNode = nullptr;
+    };
+
+    void setupHasCompleted() {
+        PlayLayer::setupHasCompleted();
+
+        auto f = m_fields.self();
+        f->zoneNode = CCDrawNode::create();
+        f->dotNode = CCDrawNode::create();
+        // Рисуем в objectLayer, чтобы координаты совпадали с мировыми
+        m_objectLayer->addChild(f->zoneNode, 1000);
+        m_objectLayer->addChild(f->dotNode, 1001);
+    }
+
+    void postUpdate(float dt) {
+        PlayLayer::postUpdate(dt);
+
+        auto f = m_fields.self();
+        if (!f->zoneNode || !f->dotNode) return;
+
+        f->zoneNode->clear();
+        f->dotNode->clear();
+
+        auto mod = Mod::get();
+        if (!mod->getSettingValue<bool>("enabled")) return;
+
+        int opacity = mod->getSettingValue<int64_t>("zone-opacity");
+        float dotSize = mod->getSettingValue<double>("dot-size");
+        float margin = mod->getSettingValue<double>("extra-margin");
+        bool hidePlayer = mod->getSettingValue<bool>("hide-player");
+
+        ccColor4F red = { 1.f, 0.f, 0.f, opacity / 255.f };
+        ccColor4F dotColor = { 0.f, 1.f, 0.f, 1.f };
+
+        // Видимая область в координатах objectLayer
+        auto winSize = CCDirector::sharedDirector()->getWinSize();
+        auto bl = m_objectLayer->convertToNodeSpace(CCPointZero);
+        auto tr = m_objectLayer->convertToNodeSpace({ winSize.width, winSize.height });
+        CCRect view(
+            bl.x - margin, bl.y - margin,
+            (tr.x - bl.x) + margin * 2.f,
+            (tr.y - bl.y) + margin * 2.f
+        );
+
+        // Игроки (точки + размеры хитбоксов)
+        std::vector<PlayerObject*> players;
+        if (m_player1) players.push_back(m_player1);
+        if (m_gameState.m_isDualMode && m_player2) players.push_back(m_player2);
+
+        // Для зон берём хитбокс первого игрока (размер у обоих одинаковый
+        // в большинстве режимов; при mini/разных формах считаем отдельно).
+        for (auto* player : players) {
+            if (hidePlayer) {
+                player->setOpacity(0);
+                if (player->m_iconSprite) player->m_iconSprite->setOpacity(0);
+                if (player->m_vehicleSprite) player->m_vehicleSprite->setOpacity(0);
+            }
+
+            auto pr = player->getObjectRect();
+            float hw = pr.size.width * 0.5f;
+            float hh = pr.size.height * 0.5f;
+
+            // Центр игрока (визуализация)
+            f->dotNode->drawDot(
+                { pr.getMidX(), pr.getMidY() }, dotSize, dotColor
+            );
+
+            // Смертельные зоны
+            for (auto* obj : CCArrayExt<GameObject*>(m_objects)) {
+                if (!obj || !isDeadly(obj)) continue;
+                if (!obj->isVisible() && obj->m_isHide) continue;
+
+                auto r = obj->getObjectRect();
+                // Быстрая отсечка по видимой области
+                if (!view.intersectsRect(inflate(r, hw, hh))) continue;
+
+                addRotatedZone(f->zoneNode, obj, hw, hh, red);
+            }
+        }
+    }
 };

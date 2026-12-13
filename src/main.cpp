@@ -1,3 +1,41 @@
+// ============================================================================
+// Inversive Hitboxes — исправленная версия (GD 2.2091 / Geode)
+//
+// Все исправления выверены по декомпилированному коду GD 2.2
+// (GJBaseGameLayer::checkCollisions / GameObject::getObjectRect /
+//  GameObject::updateOrientedBox / GameObject::updateIsOriented):
+//
+// 1. Хитбокс игрока (GameObject::m_width/m_height, PlayerObject::resetPlayerIcon
+//    и переключение режимов):
+//      куб/корабль/шар/НЛО/робот/свинг = 30x30, ВОЛНА (m_isDart) = 10x10,
+//      ПАУК (m_isSpider) = 27x27; мини-режим умножает через setScale(m_vehicleSize),
+//      т.е. PlayerObject::getObjectRect() УЖЕ содержит истинный внешний хитбокс.
+// 2. Смерть от опасности (hazard) = пересечение ВНЕШНЕГО rect игрока с rect
+//    объекта (для волны и паука — их собственные размеры 10x10 / 27x27).
+// 3. Круглые опасности (m_objectRadius > 0, пилы) при включённом
+//    "Fix Radius Collision" (LevelSettingsObject::m_fixRadiusCollision, по
+//    умолчанию true): смерть = dist(центр игрока, центр объекта) <= R + (ширина
+//    rect игрока)/2. Зона смерти — ТОЧНЫЙ КРУГ, а не скруглённый прямоугольник.
+// 4. Повёрнутые объекты (GameObject::updateIsOriented): флаг
+//    m_shouldUseOuterOb ставится ТОЛЬКО для объектов, повёрнутых не на
+//    кратный 90° угол (не круг, не декой). Смерть от такого объекта требует
+//    ОДНОВРЕМЕННО пересечения AABB и OBB — зона = пересечение двух областей.
+//    OBB строится из ХИТБОКСНЫХ размеров (m_width/m_height) — берем углы
+//    прямо из OBB2D::m_corners.
+// 5. Смерть от блока (краш) определяется ВНУТРЕННИМ хитбоксом игрока (~0.3x
+//    внешнего); волна умирает от ЛЮБОГО касания блока — у неё внешний бокс.
+// 6. Слоупы: угол наклона = atan(h/w) (GameObject::getSlopeAngle), т.е.
+//    хитбокс слоупа — диагональ ПОЛОВИНЫ его rect. Катание по слоупу
+//    коллидирует внешним боксом: центр игрока едет ровно ПО ГРАНИЦЕ
+//    (треугольник + внешний бокс), поэтому зона слоупа строится с внешним
+//    боксом — точка на границе ровно в момент смерти, и никогда не внутри.
+// 7. Активация орбов/п-padов/порталов — внешним боксом (петля активации).
+// 8. Зеркальный портал и триггер камеры трансформируют m_objectLayer
+//    (масштаб/поворот/позиция). Оверлей — потомок m_objectLayer и рисуется в
+//    системе координат уровня, поэтому любые трансформации камеры/зеркала
+//    применяются к хитбоксам автоматически и синхронно с объектами.
+// ============================================================================
+
 #include <Geode/Geode.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/LevelEditorLayer.hpp>
@@ -7,6 +45,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
+#include <set>
+#include <string>
+#include <string_view>
 #include <vector>
 
 using namespace geode::prelude;
@@ -27,12 +69,9 @@ namespace {
 
     struct TrigLUT {
         static constexpr int kCircleSegs = 24;
-        static constexpr int kQuadArcSegs = 8;
 
         std::array<float, kCircleSegs> circleCos{};
         std::array<float, kCircleSegs> circleSin{};
-        std::array<float, (kQuadArcSegs + 1) * 4> arcCos{};
-        std::array<float, (kQuadArcSegs + 1) * 4> arcSin{};
 
         TrigLUT() {
             for (int i = 0; i < kCircleSegs; i++) {
@@ -40,22 +79,30 @@ namespace {
                 circleCos[i] = std::cos(a);
                 circleSin[i] = std::sin(a);
             }
-            int idx = 0;
-            for (int q = 0; q < 4; q++) {
-                float base = q * (kPi * 0.5f);
-                for (int s = 0; s <= kQuadArcSegs; s++) {
-                    float a = base + (static_cast<float>(s) / kQuadArcSegs) * (kPi * 0.5f);
-                    arcCos[idx] = std::cos(a);
-                    arcSin[idx] = std::sin(a);
-                    idx++;
-                }
-            }
         }
     };
 
     TrigLUT const& getLUT() {
         static TrigLUT const s_lut;
         return s_lut;
+    }
+
+    // Безопасное чтение настройки: если ключа нет в mod.json, возвращаем
+    // fallback (и запоминаем отсутствие, чтобы не спамить предупреждениями
+    // Geode). Позволяет добавлять новые настройки без правки mod.json.
+    template <typename T>
+    T getSettingSafe(char const* key, T fallback) {
+        auto* mod = Mod::get();
+        static std::set<std::string> s_missing;
+        std::string k(key);
+        if (s_missing.count(k)) return fallback;
+        if constexpr (requires { static_cast<bool>(mod->getSetting(key)); }) {
+            if (!static_cast<bool>(mod->getSetting(key))) {
+                s_missing.insert(k);
+                return fallback;
+            }
+        }
+        return mod->getSettingValue<T>(key);
     }
 
     enum ZoneLayer : int {
@@ -89,6 +136,13 @@ namespace {
         bool showOrbs = true;
         float extraMargin = 120.f;
 
+        // Новые опции (при отсутствии ключей в mod.json применяются
+        // значения по умолчанию — см. new-settings-fragment.json).
+        bool hotZoneHighlight = true;   // белая пульсация зоны, в которой сейчас точка
+        bool proximityHeat = false;     // зоны бледнеют с расстоянием от игрока
+        bool showInnerBox = false;      // рамка внутреннего (блок-краш) бокса вокруг точки
+        bool deathLog = false;          // CSV-лог смертей для проверки точности зон
+
         ccColor3B hazardColor      = { 255, 40, 40 };
         ccColor3B solidColor       = { 45, 115, 255 };
         ccColor3B interactiveColor = { 50, 235, 85 };
@@ -119,6 +173,11 @@ namespace {
             showInteractive = mod->getSettingValue<bool>("show-interactive");
             showOrbs        = mod->getSettingValue<bool>("show-orbs");
             extraMargin     = static_cast<float>(mod->getSettingValue<double>("extra-margin"));
+
+            hotZoneHighlight = getSettingSafe<bool>("hot-zone-highlight", true);
+            proximityHeat    = getSettingSafe<bool>("proximity-heat", false);
+            showInnerBox     = getSettingSafe<bool>("show-inner-box", false);
+            deathLog         = getSettingSafe<bool>("death-log", false);
 
             hazardColor      = mod->getSettingValue<ccColor3B>("hazard-color");
             solidColor       = mod->getSettingValue<ccColor3B>("solid-color");
@@ -199,31 +258,33 @@ namespace {
         return true;
     }
 
+    // Флаг GD "объект повёрнут на произвольный угол" (не кратный 90°).
+    // Именно этот флаг GD ставит в GameObject::updateIsOriented и
+    // использует в checkCollisions для OBB-проверки. Никаких m_isOriented
+    // в 2.2091 не существует — прежняя проверка была мёртвым кодом.
     template <typename T>
-    bool checkIsOriented(T* obj) {
-        if constexpr (requires { obj->m_isOriented; }) {
-            return obj->m_isOriented;
+    bool checkShouldUseOuterOb(T* obj) {
+        if constexpr (requires { obj->m_shouldUseOuterOb; }) {
+            return obj->m_shouldUseOuterOb;
         }
         return false;
     }
 
+    // Настройка уровня "Fix Radius Collision" (по умолчанию в GD = true).
     template <typename T>
-    void markObjectRectDirty(T* obj) {
-        if constexpr (requires { obj->m_isObjectRectDirty; }) {
-            obj->m_isObjectRectDirty = true;
+    bool checkFixRadiusCollision(T* layer) {
+        if constexpr (requires { layer->m_levelSettings->m_fixRadiusCollision; }) {
+            if (layer->m_levelSettings) {
+                return layer->m_levelSettings->m_fixRadiusCollision;
+            }
         }
+        return true;
     }
 
     template <typename T>
     bool extractOBBCorners(T* obb, CCPoint out[4]) {
         if (!obb) return false;
-        if constexpr (requires { obb->m_p1_1; obb->m_p1_2; obb->m_p1_3; obb->m_p1_4; }) {
-            out[0] = obb->m_p1_1;
-            out[1] = obb->m_p1_2;
-            out[2] = obb->m_p1_3;
-            out[3] = obb->m_p1_4;
-            return true;
-        } else if constexpr (requires { obb->m_corners; }) {
+        if constexpr (requires { obb->m_corners; }) {
             for (int i = 0; i < 4; i++) out[i] = obb->m_corners[i];
             return true;
         }
@@ -241,7 +302,7 @@ namespace {
     }
 
     // -----------------------------------------------------------------
-    // ГЕОМЕТРИЯ: точный хитбокс с учётом любых поворотов и Rotate Trigger
+    // ГЕОМЕТРИЯ
     // -----------------------------------------------------------------
 
     float normalizeAngle360(float deg) {
@@ -250,27 +311,10 @@ namespace {
         return a;
     }
 
-    // true, если объект не скошен и повёрнут строго на угол, кратный 90° (0/90/180/270)
-    bool isExactRightAngle(float rotX, float rotY) {
-        float nx = normalizeAngle360(rotX);
-        float ny = normalizeAngle360(rotY);
-        float diff = std::abs(nx - ny);
-        if (diff > 180.f) diff = 360.f - diff;
-        if (diff > 0.05f) return false;
-
-        float mod90 = std::fmod(nx, 90.f);
-        return (mod90 < 0.05f) || (90.f - mod90 < 0.05f);
-    }
-
-    bool isValidQuad(CCPoint const q[4]) {
-        float minX = std::min({ q[0].x, q[1].x, q[2].x, q[3].x });
-        float maxX = std::max({ q[0].x, q[1].x, q[2].x, q[3].x });
-        float minY = std::min({ q[0].y, q[1].y, q[2].y, q[3].y });
-        float maxY = std::max({ q[0].y, q[1].y, q[2].y, q[3].y });
-        return (maxX - minX) > 0.01f || (maxY - minY) > 0.01f;
-    }
-
-    // Поворот/перекос точки вокруг pivot по конвенции Cocos2d-x (rot > 0 = по часовой)
+    // Поворот/перекос точки вокруг pivot по конвенции Cocos2d-x (rot > 0 = по
+    // часовой на экране). Совпадает с матрицей nodeToParentTransform и с
+    // ориентацией OBB в GD (calculateWithCenter получает -getObjectRotation()
+    // в математической конвенции — результат идентичен).
     CCPoint rotatePointAroundCW(CCPoint pt, CCPoint pivot, float rotXDeg, float rotYDeg) {
         float radX = rotXDeg * kPi / 180.f;
         float radY = rotYDeg * kPi / 180.f;
@@ -282,168 +326,146 @@ namespace {
         );
     }
 
-    // Фоллбэк на случай, если OBB2D недоступен для повёрнутого объекта
-    CCRect getUnrotatedRectFallback(GameObject* obj) {
-        float savedRX = obj->getRotationX();
-        float savedRY = obj->getRotationY();
-        if (std::abs(savedRX) < 0.001f && std::abs(savedRY) < 0.001f) {
-            return obj->getObjectRect();
-        }
-        obj->setRotation(0.f);
-        markObjectRectDirty(obj);
-        CCRect r = obj->getObjectRect();
-        if (std::abs(savedRX - savedRY) < 0.001f) {
-            obj->setRotation(savedRX);
-        } else {
-            obj->setRotationX(savedRX);
-            obj->setRotationY(savedRY);
-        }
-        markObjectRectDirty(obj);
-        return r;
+    bool isValidQuad(CCPoint const q[4]) {
+        float minX = std::min({ q[0].x, q[1].x, q[2].x, q[3].x });
+        float maxX = std::max({ q[0].x, q[1].x, q[2].x, q[3].x });
+        float minY = std::min({ q[0].y, q[1].y, q[2].y, q[3].y });
+        float maxY = std::max({ q[0].y, q[1].y, q[2].y, q[3].y });
+        return (maxX - minX) > 0.01f || (maxY - minY) > 0.01f;
     }
 
-    // Возвращает 4 точных угла хитбокса в локальном порядке [BL, BR, TR, TL],
-    // перенесённые в мировые координаты с учётом поворота и Rotate Trigger.
-    void getObjectHitboxCorners(GameObject* obj, CCPoint out[4]) {
-        float rotX = obj->getRotationX();
-        float rotY = obj->getRotationY();
+    // Выпуклая оболочка (алгоритм Эндрю). Возвращает CCW-контур без дублей.
+    // Порядок входных точек не важен — критично для OBB2D::m_corners,
+    // порядок которых в GD не документирован.
+    template <int kMaxIn>
+    int convexHull(CCPoint const (&pts)[kMaxIn], int n, CCPoint* hull) {
+        if (n < 1) return 0;
+        CCPoint sorted[64];
+        if (n > 64) n = 64;
+        for (int i = 0; i < n; i++) sorted[i] = pts[i];
+        std::sort(sorted, sorted + n, [](CCPoint const& a, CCPoint const& b) {
+            return a.x < b.x || (a.x == b.x && a.y < b.y);
+        });
 
-        // 1. Углы, кратные 90° (и не oriented): getObjectRect() в GD уже точен
-        if (!checkIsOriented(obj) && isExactRightAngle(rotX, rotY)) {
-            CCRect r = obj->getObjectRect();
-            CCPoint bl = ccp(r.getMinX(), r.getMinY());
-            CCPoint br = ccp(r.getMaxX(), r.getMinY());
-            CCPoint tr = ccp(r.getMaxX(), r.getMaxY());
-            CCPoint tl = ccp(r.getMinX(), r.getMaxY());
+        auto cross = [](CCPoint const& o, CCPoint const& a, CCPoint const& b) {
+            return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+        };
 
-            int steps = static_cast<int>(std::lround(normalizeAngle360(rotX) / 90.f)) & 3;
-            switch (steps) {
-                case 0: out[0] = bl; out[1] = br; out[2] = tr; out[3] = tl; break;
-                case 1: out[0] = tl; out[1] = bl; out[2] = br; out[3] = tr; break;
-                case 2: out[0] = tr; out[1] = tl; out[2] = bl; out[3] = br; break;
-                case 3: out[0] = br; out[1] = tr; out[2] = tl; out[3] = bl; break;
-            }
-            return;
+        int k = 0;
+        for (int i = 0; i < n; i++) {
+            while (k >= 2 && cross(hull[k - 2], hull[k - 1], sorted[i]) <= 0.f) k--;
+            hull[k++] = sorted[i];
         }
-
-        // 2. Произвольный угол / Rotate Trigger / oriented: берём реальный OBB2D из GD
-        CCPoint obbCorners[4];
-        if (tryGetObjectOBBCorners(obj, obbCorners) && isValidQuad(obbCorners)) {
-            for (int i = 0; i < 4; i++) out[i] = obbCorners[i];
-            return;
+        for (int i = n - 1, t = k + 1; i > 0; i--) {
+            while (k >= t && cross(hull[k - 2], hull[k - 1], sorted[i - 1]) <= 0.f) k--;
+            hull[k++] = sorted[i - 1];
         }
-
-        // 3. Безопасный фоллбэк
-        CCRect r = getUnrotatedRectFallback(obj);
-        out[0] = ccp(r.getMinX(), r.getMinY());
-        out[1] = ccp(r.getMaxX(), r.getMinY());
-        out[2] = ccp(r.getMaxX(), r.getMaxY());
-        out[3] = ccp(r.getMinX(), r.getMaxY());
-
-        if (std::abs(rotX) >= 0.05f || std::abs(rotY) >= 0.05f) {
-            CCPoint pivot = obj->getPosition();
-            for (int i = 0; i < 4; i++) {
-                out[i] = rotatePointAroundCW(out[i], pivot, rotX, rotY);
-            }
-        }
+        k--;
+        return k;
     }
 
-    // Точные 3 вершины уклона (Slope) с учётом flipX/flipY и любых поворотов
-    void getSlopeTriangle(GameObject* obj, CCPoint out[3]) {
-        CCPoint corners[4]; // локальные [BL, BR, TR, TL] в мировых координатах
-        getObjectHitboxCorners(obj, corners);
+    // Отсечение выпуклого многоугольника subject выпуклым контуром clip
+    // (оба CCW). Возвращает точную область пересечения — это ровно то
+    // множество позиций точки игрока, где умираешь от повёрнутого объекта
+    // (в GD смерть требует И AABB-пересечения, И OBB-пересечения).
+    template <int kMaxSub, int kMaxClip>
+    int clipConvex(CCPoint const (&subject)[kMaxSub], int nSub,
+                   CCPoint const (&clip)[kMaxClip], int nClip, CCPoint* out) {
+        if (nSub < 3 || nClip < 3) return 0;
+        CCPoint cur[64];
+        CCPoint next[64];
+        int nCur = std::min(nSub, 64);
+        for (int i = 0; i < nCur; i++) cur[i] = subject[i];
 
-        bool fx = obj->isFlipX() ^ (obj->getScaleX() < 0.f);
-        bool fy = obj->isFlipY() ^ (obj->getScaleY() < 0.f);
+        for (int e = 0; e < nClip; e++) {
+            CCPoint const& a = clip[e];
+            CCPoint const& b = clip[(e + 1) % nClip];
+            float ex = b.x - a.x;
+            float ey = b.y - a.y;
 
-        CCPoint const& bl = corners[0];
-        CCPoint const& br = corners[1];
-        CCPoint const& tr = corners[2];
-        CCPoint const& tl = corners[3];
-
-        // Базовый уклон: /| (низ плоский, стенка справа)
-        if (!fx && !fy)      { out[0] = bl; out[1] = br; out[2] = tr; }
-        else if (fx && !fy)  { out[0] = bl; out[1] = br; out[2] = tl; }
-        else if (!fx && fy)  { out[0] = tl; out[1] = tr; out[2] = br; }
-        else                 { out[0] = tl; out[1] = tr; out[2] = bl; }
-    }
-
-    // -----------------------------------------------------------------
-    // Классификация объектов GD
-    // -----------------------------------------------------------------
-
-    enum class ObjKind {
-        None,
-        Hazard,
-        Solid,
-        SlopeHazard,
-        SlopeSolid,
-        Orb,
-        Interactive,
-        EditorTriggerBox
-    };
-
-    bool isSpeedPortalID(int id) {
-        return id == 200 || id == 201 || id == 202 || id == 203 || id == 1334;
-    }
-
-    bool isSpecialModifierBlockID(int id) {
-        return id == 1755 || id == 1813 || id == 1829 || id == 1859 || id == 2866;
-    }
-
-    ObjKind classifyObject(GameObject* obj, bool isEditor, bool isWave, ModConfig const& cfg) {
-        int id = obj->m_objectID;
-        int type = static_cast<int>(obj->m_objectType);
-
-        if (isSpeedPortalID(id)) {
-            return cfg.showInteractive ? ObjKind::Interactive : ObjKind::None;
-        }
-
-        if (type == 7) return ObjKind::None;
-        if (checkNoTouch(obj)) return ObjKind::None;
-
-        switch (type) {
-            case 2:
-            case 47:
-                return ObjKind::Hazard;
-
-            case 25:
-                if (checkSlopeHazard(obj)) return ObjKind::SlopeHazard;
-                if (!cfg.showSolids || checkPassable(obj)) return ObjKind::None;
-                return ObjKind::SlopeSolid;
-
-            case 0:
-                if (!cfg.showSolids || checkPassable(obj)) return ObjKind::None;
-                return ObjKind::Solid;
-
-            case 20:
-                if (!isWave || !cfg.showSolids || checkPassable(obj)) return ObjKind::None;
-                return ObjKind::Solid;
-
-            case 11: case 12: case 29: case 32: case 35:
-            case 36: case 37: case 38: case 43: case 46:
-                return cfg.showOrbs ? ObjKind::Orb : ObjKind::None;
-
-            case 3:  case 4:  case 5:  case 6:  case 8:  case 9:
-            case 10: case 13: case 14: case 15: case 16: case 17:
-            case 18: case 22: case 23: case 24: case 26: case 27:
-            case 28: case 30: case 31: case 33: case 34: case 41:
-            case 42: case 44:
-                return cfg.showInteractive ? ObjKind::Interactive : ObjKind::None;
-
-            case 19: case 39: case 40: case 45:
-                if (!isEditor || !cfg.showInteractive) return ObjKind::None;
-                if (isSpecialModifierBlockID(id) || checkTouchTriggered(obj)) {
-                    return ObjKind::Interactive;
+            int nNext = 0;
+            for (int i = 0; i < nCur; i++) {
+                CCPoint const& p = cur[i];
+                CCPoint const& q = cur[(i + 1) % nCur];
+                float sp = ex * (p.y - a.y) - ey * (p.x - a.x);
+                float sq = ex * (q.y - a.y) - ey * (q.x - a.x);
+                if (sp >= -0.0001f) {
+                    next[nNext++] = p;
                 }
-                return ObjKind::EditorTriggerBox;
-
-            default:
-                if (isEditor && cfg.showInteractive && checkIsTrigger(obj)) {
-                    return checkTouchTriggered(obj) ? ObjKind::Interactive : ObjKind::EditorTriggerBox;
+                if ((sp > 0.f && sq < -0.0001f) || (sp < -0.0001f && sq > 0.f)) {
+                    float denom = sp - sq;
+                    if (std::abs(denom) > 1e-9f) {
+                        float t = sp / denom;
+                        next[nNext++] = ccp(p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t);
+                    }
                 }
-                return ObjKind::None;
+                if (nNext > 60) return 0;
+            }
+            nCur = nNext;
+            for (int i = 0; i < nCur; i++) cur[i] = next[i];
+            if (nCur < 3) return 0;
         }
+        for (int i = 0; i < nCur; i++) out[i] = cur[i];
+        return nCur;
+    }
+
+    // Сдвиг выпуклого CCW-многоугольника внутрь на dist по всем рёбрам
+    // (используется для внутренней заливки при включённой обводке).
+    template <int kMaxIn>
+    bool insetConvexPolygon(CCPoint const (&poly)[kMaxIn], int n, float dist, CCPoint* out) {
+        if (n < 3 || dist <= 0.0001f) {
+            for (int i = 0; i < n; i++) out[i] = poly[i];
+            return n >= 3;
+        }
+        CCPoint shifted[64];
+        int nShifted = std::min(n, 64);
+        for (int i = 0; i < nShifted; i++) {
+            CCPoint const& a = poly[i];
+            CCPoint const& b = poly[(i + 1) % n];
+            float ex = b.x - a.x;
+            float ey = b.y - a.y;
+            float len = std::sqrt(ex * ex + ey * ey);
+            if (len < 1e-6f) return false;
+            // внутренняя нормаль CCW-контура — левая нормаль ребра
+            float nx = -ey / len;
+            float ny = ex / len;
+            shifted[i] = ccp(a.x + nx * dist, a.y + ny * dist);
+        }
+        return clipConvex(poly, n, shifted, nShifted, out) >= 3;
+    }
+
+    // Точка внутри выпуклого CCW-многоугольника? Порог -0.02 делает точку
+    // "на границе" внутренней — важно для лога смертей (в момент смерти
+    // точка стоит ровно на краю зоны).
+    template <int kMaxIn>
+    bool pointInConvexPolygon(CCPoint const& pt, CCPoint const (&poly)[kMaxIn], int n) {
+        if (n < 3) return false;
+        for (int i = 0; i < n; i++) {
+            CCPoint const& a = poly[i];
+            CCPoint const& b = poly[(i + 1) % n];
+            float cross = (b.x - a.x) * (pt.y - a.y) - (b.y - a.y) * (pt.x - a.x);
+            if (cross < -0.02f) return false;
+        }
+        return true;
+    }
+
+    float distPointToSegment(CCPoint const& p, CCPoint const& a, CCPoint const& b) {
+        float dx = b.x - a.x;
+        float dy = b.y - a.y;
+        float len2 = dx * dx + dy * dy;
+        if (len2 < 1e-9f) return ccpDistance(p, a);
+        float t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2;
+        t = std::clamp(t, 0.f, 1.f);
+        return ccpDistance(p, ccp(a.x + dx * t, a.y + dy * t));
+    }
+
+    template <int kMaxIn>
+    float minEdgeDistance(CCPoint const& pt, CCPoint const (&poly)[kMaxIn], int n) {
+        float best = 1e9f;
+        for (int i = 0; i < n; i++) {
+            best = std::min(best, distPointToSegment(pt, poly[i], poly[(i + 1) % n]));
+        }
+        return best;
     }
 
     // -----------------------------------------------------------------
@@ -485,77 +507,64 @@ namespace {
         }
     }
 
-    void emitRoundedRectMinkowski(
+    // Сумма Минковского произвольного выпуклого основания с набором
+    // офсетов: hull{base_i + off_j}. Для офсетов (±hw, ±hh) это зона
+    // "объект + бокс игрока", для офсетов углов повёрнутого OBB игрока —
+    // зона "объект + повёрнутый бокс игрока".
+    template <int kMaxBase, int kMaxOff>
+    void emitMinkowskiOffsets(
         std::vector<ColorVert>& buf,
-        float cx, float cy, float R, float hw, float hh,
-        ccColor4B col
+        CCPoint const (&base)[kMaxBase], int baseCount,
+        CCPoint const (&offs)[kMaxOff], int offCount,
+        ccColor4B col,
+        CCPoint* outHull = nullptr,
+        int* outHullCount = nullptr
     ) {
-        if (R <= 0.f && (hw <= 0.f || hh <= 0.f)) return;
-        auto const& lut = getLUT();
-        constexpr int kPerQuad = TrigLUT::kQuadArcSegs + 1;
-        CCPoint poly[kPerQuad * 4];
-
-        float cornerX[4] = { cx + hw, cx - hw, cx - hw, cx + hw };
-        float cornerY[4] = { cy + hh, cy + hh, cy - hh, cy - hh };
-
-        int idx = 0;
-        for (int q = 0; q < 4; q++) {
-            for (int s = 0; s <= TrigLUT::kQuadArcSegs; s++) {
-                int lutIdx = q * kPerQuad + s;
-                poly[idx++] = ccp(
-                    cornerX[q] + lut.arcCos[lutIdx] * R,
-                    cornerY[q] + lut.arcSin[lutIdx] * R
-                );
-            }
-        }
-        pushConvexFan(buf, poly, idx, col);
-    }
-
-    void emitPolygonMinkowski(
-        std::vector<ColorVert>& buf,
-        CCPoint const* baseVerts, int baseCount,
-        float hw, float hh,
-        ccColor4B col
-    ) {
-        CCPoint pts[16];
+        if (baseCount < 1 || offCount < 1) return;
+        CCPoint pts[64];
         int n = 0;
-        if (hw <= 0.001f && hh <= 0.001f) {
-            for (int i = 0; i < baseCount && n < 16; i++) {
-                pts[n++] = baseVerts[i];
-            }
-        } else {
-            for (int i = 0; i < baseCount && n + 4 <= 16; i++) {
-                float px = baseVerts[i].x;
-                float py = baseVerts[i].y;
-                pts[n++] = ccp(px - hw, py - hh);
-                pts[n++] = ccp(px + hw, py - hh);
-                pts[n++] = ccp(px + hw, py + hh);
-                pts[n++] = ccp(px - hw, py + hh);
+        for (int i = 0; i < baseCount && i < kMaxBase; i++) {
+            for (int j = 0; j < offCount && j < kMaxOff; j++) {
+                if (n >= 64) return;
+                pts[n++] = ccp(base[i].x + offs[j].x, base[i].y + offs[j].y);
             }
         }
-
-        std::sort(pts, pts + n, [](CCPoint const& a, CCPoint const& b) {
-            return a.x < b.x || (a.x == b.x && a.y < b.y);
-        });
-
-        auto cross = [](CCPoint const& o, CCPoint const& a, CCPoint const& b) {
-            return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
-        };
-
-        CCPoint hull[32];
-        int k = 0;
-        for (int i = 0; i < n; i++) {
-            while (k >= 2 && cross(hull[k - 2], hull[k - 1], pts[i]) <= 0.f) k--;
-            hull[k++] = pts[i];
+        CCPoint hull[64];
+        int k = convexHull<64>(pts, n, hull);
+        if (outHull && outHullCount) {
+            for (int i = 0; i < k; i++) outHull[i] = hull[i];
+            *outHullCount = k;
         }
-        for (int i = n - 1, t = k + 1; i > 0; i--) {
-            while (k >= t && cross(hull[k - 2], hull[k - 1], pts[i - 1]) <= 0.f) k--;
-            hull[k++] = pts[i - 1];
-        }
-        k--;
         if (k >= 3) {
             pushConvexFan(buf, hull, k, col);
         }
+    }
+
+    // Сумма Минковского выпуклого основания с осевым боксом (±hw, ±hh).
+    // outHull/outHullCount (если заданы) получают контур нарисованной зоны —
+    // используется для теста "точка внутри зоны" (подсветка/лог смертей).
+    template <int kMaxBase>
+    void emitBoxMinkowski(
+        std::vector<ColorVert>& buf,
+        CCPoint const (&base)[kMaxBase], int baseCount,
+        float hw, float hh,
+        ccColor4B col,
+        CCPoint* outHull = nullptr,
+        int* outHullCount = nullptr
+    ) {
+        if (hw < 0.0001f && hh < 0.0001f) {
+            if (outHull && outHullCount) {
+                int k = std::min(baseCount, 64);
+                for (int i = 0; i < k; i++) outHull[i] = base[i];
+                *outHullCount = k;
+            }
+            pushConvexFan(buf, base, baseCount, col);
+            return;
+        }
+        CCPoint offs[4] = {
+            ccp(-hw, -hh), ccp(hw, -hh), ccp(hw, hh), ccp(-hw, hh)
+        };
+        emitMinkowskiOffsets(buf, base, baseCount, offs, 4, col, outHull, outHullCount);
     }
 
     void emitFilledCircle(
@@ -563,6 +572,7 @@ namespace {
         CCPoint center, float radius,
         ccColor4B col
     ) {
+        if (radius <= 0.01f) return;
         auto const& lut = getLUT();
         constexpr int N = TrigLUT::kCircleSegs;
         for (int i = 0; i < N; i++) {
@@ -574,7 +584,186 @@ namespace {
     }
 
     // -----------------------------------------------------------------
-    // Состояние анимации хитбокса и следа для каждого игрока
+    // Хитбокс объекта: 4 угла в порядке [BL, BR, TR, TL] локальной рамки
+    // -----------------------------------------------------------------
+
+    // Возвращает 4 угла хитбокса в МИРОВЫХ координатах, упорядоченных как
+    // локальные [BL, BR, TR, TL] объекта:
+    //  - объект без поворота / на кратных 90°: getObjectRect() — GD сам
+    //    пересчитывает rect с учётом m_isRotationAligned (swap w/h);
+    //  - произвольный угол (m_shouldUseOuterOb): OBB2D::m_corners — данные
+    //    GD о повёрнутом хитбоксе, порядок нормализуем, сохраняя контур.
+    // Возвращает false, если данные получить не удалось.
+    bool getObjectHitboxCorners(GameObject* obj, CCPoint out[4]) {
+        if (checkShouldUseOuterOb(obj)) {
+            CCPoint obb[4];
+            if (tryGetObjectOBBCorners(obj, obb) && isValidQuad(obb)) {
+                for (int i = 0; i < 4; i++) out[i] = obb[i];
+                return true;
+            }
+            return false;
+        }
+
+        CCRect r = obj->getObjectRect();
+        CCPoint bl = ccp(r.getMinX(), r.getMinY());
+        CCPoint br = ccp(r.getMaxX(), r.getMinY());
+        CCPoint tr = ccp(r.getMaxX(), r.getMaxY());
+        CCPoint tl = ccp(r.getMinX(), r.getMaxY());
+
+        int steps = static_cast<int>(std::lround(normalizeAngle360(obj->getRotationX()) / 90.f)) & 3;
+        switch (steps) {
+            case 0: out[0] = bl; out[1] = br; out[2] = tr; out[3] = tl; break;
+            case 1: out[0] = tl; out[1] = bl; out[2] = br; out[3] = tr; break;
+            case 2: out[0] = tr; out[1] = tl; out[2] = bl; out[3] = br; break;
+            case 3: out[0] = br; out[1] = tr; out[2] = tl; out[3] = bl; break;
+        }
+        return true;
+    }
+
+    // Точные 3 вершины уклона (Slope). Хитбокс слоупа в GD — диагональ
+    // половины rect (getSlopeAngle() = atan(h/w)). Базовый уклон: "/|"
+    // (низ плоский, стенка справа) с вершинами BL, BR, TR; флипы меняют
+    // набор вершин; поворот добирается по quadrant-у или явным поворотом
+    // вокруг позиции объекта (для Rotate Trigger / произвольных углов).
+    void getSlopeTriangle(GameObject* obj, CCPoint out[3]) {
+        CCRect r = obj->getObjectRect();
+        bool fx = obj->isFlipX();
+        bool fy = obj->isFlipY();
+
+        float rotX = obj->getRotationX();
+        float rotY = obj->getRotationY();
+
+        if (checkShouldUseOuterOb(obj)) {
+            // Произвольный угол: rect — не повёрнут (нет swap), вершины
+            // локальной рамки поворачиваем вокруг позиции объекта.
+            CCPoint pivot = obj->getPosition();
+            CCPoint bl = ccp(r.getMinX(), r.getMinY());
+            CCPoint br = ccp(r.getMaxX(), r.getMinY());
+            CCPoint tr = ccp(r.getMaxX(), r.getMaxY());
+            CCPoint tl = ccp(r.getMinX(), r.getMaxY());
+
+            CCPoint a, b, c;
+            if (!fx && !fy)      { a = bl; b = br; c = tr; }
+            else if (fx && !fy)  { a = bl; b = br; c = tl; }
+            else if (!fx && fy)  { a = tl; b = tr; c = br; }
+            else                 { a = tl; b = tr; c = bl; }
+
+            out[0] = rotatePointAroundCW(a, pivot, rotX, rotY);
+            out[1] = rotatePointAroundCW(b, pivot, rotX, rotY);
+            out[2] = rotatePointAroundCW(c, pivot, rotX, rotY);
+            return;
+        }
+
+        // Кратные 90°: getObjectRect() уже развёрнут (swap w/h), углы
+        // перемаркировываем в локальный порядок [BL, BR, TR, TL].
+        CCPoint corners[4];
+        getObjectHitboxCorners(obj, corners);
+
+        CCPoint const& bl = corners[0];
+        CCPoint const& br = corners[1];
+        CCPoint const& tr = corners[2];
+        CCPoint const& tl = corners[3];
+
+        if (!fx && !fy)      { out[0] = bl; out[1] = br; out[2] = tr; }
+        else if (fx && !fy)  { out[0] = bl; out[1] = br; out[2] = tl; }
+        else if (!fx && fy)  { out[0] = tl; out[1] = tr; out[2] = br; }
+        else                 { out[0] = tl; out[1] = tr; out[2] = bl; }
+    }
+
+    // -----------------------------------------------------------------
+    // Классификация объектов GD (по GameObjectType из биндингов 2.2091)
+    // -----------------------------------------------------------------
+
+    enum class ObjKind {
+        None,
+        Hazard,
+        Solid,
+        SlopeHazard,
+        SlopeSolid,
+        Orb,
+        Interactive,
+        EditorTriggerBox
+    };
+
+    bool isSpeedPortalID(int id) {
+        return id == 200 || id == 201 || id == 202 || id == 203 || id == 1334;
+    }
+
+    // Особые блоки-модификаторы (тип Modifier); в игре сами по себе с
+    // игроком не взаимодействуют — показываем их рамки только в редакторе.
+    bool isSpecialModifierBlockID(int id) {
+        return id == 1755 || id == 1813 || id == 1829 || id == 1859 || id == 2866;
+    }
+
+    ObjKind classifyObject(GameObject* obj, bool isEditor, ModConfig const& cfg) {
+        int id = obj->m_objectID;
+        int type = static_cast<int>(obj->m_objectType);
+
+        if (isSpeedPortalID(id)) {
+            return cfg.showInteractive ? ObjKind::Interactive : ObjKind::None;
+        }
+
+        if (type == 7) return ObjKind::None; // Decoration
+        if (checkNoTouch(obj)) return ObjKind::None;
+
+        switch (type) {
+            case 2:  // Hazard
+            case 47: // AnimatedHazard
+                return ObjKind::Hazard;
+
+            case 25: // Slope
+                if (checkSlopeHazard(obj)) return ObjKind::SlopeHazard;
+                if (!cfg.showSolids || checkPassable(obj)) return ObjKind::None;
+                return ObjKind::SlopeSolid;
+
+            case 0: // Solid
+                if (!cfg.showSolids || checkPassable(obj)) return ObjKind::None;
+                return ObjKind::Solid;
+
+            case 11: case 12: case 29: case 32: case 35:
+            case 36: case 37: case 38: case 43: case 46:
+                // YellowJumpRing, PinkJumpRing, GreenRing, DropRing,
+                // RedJumpRing, CustomRing, DashRing, GravityDashRing,
+                // SpiderOrb, TeleportOrb
+                return cfg.showOrbs ? ObjKind::Orb : ObjKind::None;
+
+            case 3:  case 4:  case 5:  case 6:  case 8:  case 9:
+            case 10: case 13: case 14: case 15: case 16: case 17:
+            case 18: case 19: case 22: case 23: case 24: case 26:
+            case 27: case 28: case 30: case 31: case 33: case 34:
+            case 41: case 42: case 44:
+                // Порталы (гравитация/режимы/размер/дуал/зеркало/телепорт),
+                // пады, SecretCoin/Collectible/UserCoin, свинг-портал и пр.
+                // ИСПРАВЛЕНО: сюда добавлен 19 — UfoPortal (раньше UFO-порталы
+                // не отображались в игре вовсе: 19 ошибочно числился
+                // "редакторным триггером").
+                return cfg.showInteractive ? ObjKind::Interactive : ObjKind::None;
+
+            case 21: // Breakable — разбивается при касании, смерти не даёт
+            case 39: // CollisionObject — взаимодействует только с объектами
+            case 45: // EnterEffectObject
+                return ObjKind::None;
+
+            case 20: // Modifier (блоки-модификаторы 1755/1813/1829/1859/2866)
+            case 40: // Special
+                if (!isEditor || !cfg.showInteractive) return ObjKind::None;
+                if (isSpecialModifierBlockID(id) || checkTouchTriggered(obj)) {
+                    return ObjKind::Interactive;
+                }
+                return ObjKind::EditorTriggerBox;
+
+            default:
+                if (isEditor && cfg.showInteractive && checkIsTrigger(obj)) {
+                    return checkTouchTriggered(obj) ? ObjKind::Interactive : ObjKind::EditorTriggerBox;
+                }
+                return ObjKind::None;
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Состояние анимации хитбокса и следа для каждого игрока.
+    // Размеры берем ТОЛЬКО из getObjectRect() — это истинный внешний
+    // хитбокс GD (30 куб, 10 волна, 27 паук, умноженный на масштаб мини).
     // -----------------------------------------------------------------
 
     struct PlayerMorphState {
@@ -608,22 +797,25 @@ namespace {
             float vSize = (p->m_vehicleSize > 0.05f) ? p->m_vehicleSize : 1.f;
             auto pr = p->getObjectRect();
 
-            float rawW = (pr.size.width > 0.1f) ? pr.size.width : (30.f * vSize);
-            float rawH = (pr.size.height > 0.1f) ? pr.size.height : (30.f * vSize);
+            // Внешний бокс игрока: именно с ним GD проверяет смерть от
+            // опасностей и активацию объектов. Фоллбэк — только на случай
+            // вырожденного rect (в норме недостижим).
+            float outerHW = (pr.size.width  > 0.1f) ? pr.size.width  * 0.5f : 15.f * vSize;
+            float outerHH = (pr.size.height > 0.1f) ? pr.size.height * 0.5f : 15.f * vSize;
 
-            bool alreadyWaveShrunk = p->m_isDart && (rawW < 20.f * vSize);
-            float fullHW = alreadyWaveShrunk ? (15.f * vSize) : (rawW * 0.5f);
-            float fullHH = alreadyWaveShrunk ? (15.f * vSize) : (rawH * 0.5f);
-
-            // Хазарды: полный бокс у всех форм, у волны — внутренний маленький (0.3x)
-            float targetHazHW   = p->m_isDart ? (fullHW * 0.3f) : fullHW;
-            float targetHazHH   = p->m_isDart ? (fullHH * 0.3f) : fullHH;
-            // Твёрдые блоки: смертельная зона определяется внутренним (синим) хитбоксом игрока (0.3x)
-            float targetSolidHW = fullHW * 0.3f;
-            float targetSolidHH = fullHH * 0.3f;
-            // Интерактив (орбы, порталы, пады): полный бокс
-            float targetInterHW = fullHW;
-            float targetInterHH = fullHH;
+            // Опасности: ИСПРАВЛЕНО — полный внешний бокс у всех режимов
+            // (волна 5, паук 13.5, мини x0.6 — берется из rect). Прежний
+            // код подменял волне rect фейковым 30x30, из-за чего зоны
+            // волны не совпадали с реальной смертью.
+            float targetHazHW = outerHW;
+            float targetHazHH = outerHH;
+            // Блоки: краш определяется ВНУТРЕННИМ хитбоксом (~0.3x внешнего);
+            // волна умирает от любого касания блока — у неё внешний бокс.
+            float targetSolidHW = p->m_isDart ? outerHW : (outerHW * 0.3f);
+            float targetSolidHH = p->m_isDart ? outerHH : (outerHH * 0.3f);
+            // Интерактив (орбы, пады, порталы): внешний бокс (активация).
+            float targetInterHW = outerHW;
+            float targetInterHH = outerHH;
 
             if (!initialized || !smooth || dt <= 0.f) {
                 hazardHW = targetHazHW; hazardHH = targetHazHH;
@@ -689,6 +881,17 @@ namespace {
         std::array<std::vector<ColorVert>, LayerCount> m_outlineVerts;
         std::vector<ColorVert> m_fgVerts;
 
+        // Подсветка "горячих" зон (точка игрока внутри зоны — смерть или
+        // тревога о неточности) и данные для CSV-лога смертей.
+        std::vector<ColorVert> m_hotVerts;
+        float m_hotClock = 0.f;
+        bool m_deathLogArmed = false;
+        int m_deathLogPlayer = 0;
+        bool m_deathLogFound = false;
+        float m_deathLogBestDist = 1e9f;
+        int m_deathLogObjID = 0;
+        int m_deathLogKind = 0;
+
         static IHOverlayNode* create(GJBaseGameLayer* layer) {
             auto* ret = new IHOverlayNode();
             if (ret && ret->initWithLayer(layer)) {
@@ -708,6 +911,7 @@ namespace {
                 m_outlineVerts[i].reserve(4096);
             }
             m_fgVerts.reserve(2048);
+            m_hotVerts.reserve(4096);
 
             // Восстанавливаем трейл при переходе PlayLayer -> Edit Level
             if (typeinfo_cast<LevelEditorLayer*>(layer) && g_savedTrail.pendingRestore) {
@@ -781,6 +985,13 @@ namespace {
             if (!m_gameLayer) return;
 
             float safeDt = std::clamp(dt, 0.f, 0.05f);
+            m_hotClock += safeDt;
+
+            // Если игрок уже возродился, ожидающий лог смерти не нужен.
+            if (m_deathLogArmed) {
+                PlayerObject* pd = (m_deathLogPlayer == 2) ? m_gameLayer->m_player2 : m_gameLayer->m_player1;
+                if (!pd || !pd->m_isDead) m_deathLogArmed = false;
+            }
 
             auto* editor = typeinfo_cast<LevelEditorLayer*>(m_gameLayer);
             bool isEditor = (editor != nullptr);
@@ -828,93 +1039,390 @@ namespace {
             }
         }
 
+        // -----------------------------------------------------------------
+        // "Горячие" зоны и CSV-лог смертей
+        // -----------------------------------------------------------------
+
+        static CCPoint getPlayerDot(PlayerObject* p) {
+            if (!p) return ccp(0.f, 0.f);
+            auto pr = p->getObjectRect();
+            if (pr.size.width > 0.f && pr.size.height > 0.f) {
+                return ccp(pr.getMidX(), pr.getMidY());
+            }
+            return p->getRealPosition();
+        }
+
+        size_t totalZoneVerts() const {
+            size_t total = m_hotVerts.size();
+            for (int i = 0; i < LayerCount; i++) {
+                total += m_fillVerts[i].size() + m_outlineVerts[i].size();
+            }
+            return total;
+        }
+
+        void noteDeathLog(ZoneLayer layer, ObjKind kind, GameObject* obj, float edgeDist) {
+            if (!m_cfg.deathLog || !m_deathLogArmed) return;
+            int want = m_deathLogPlayer;
+            bool matches =
+                (want == 1 && (layer == LayerHazardP1 || layer == LayerSolidP1)) ||
+                (want == 2 && (layer == LayerHazardP2 || layer == LayerSolidP2));
+            if (!matches) return;
+            if (edgeDist < m_deathLogBestDist) {
+                m_deathLogBestDist = edgeDist;
+                m_deathLogFound = true;
+                m_deathLogObjID = obj ? obj->m_objectID : 0;
+                m_deathLogKind = static_cast<int>(kind);
+            }
+        }
+
+        // Запоминаем зону, в которой прямо сейчас находится точка игрока.
+        // Для точных зон это случается только в момент смерти; белая
+        // пульсация такой зоны = визуальный сигнал "здесь умрёшь", а
+        // пульсация при ЖИВОМ игроке = индикатор расхождения с GD.
+        template <int kMaxPoly>
+        void captureHot(
+            ZoneLayer layer, ObjKind kind, GameObject* obj,
+            CCPoint const (&poly)[kMaxPoly], int n,
+            CCPoint dot, bool dead
+        ) {
+            if (!m_cfg.hotZoneHighlight || n < 3) return;
+            if (kind != ObjKind::Hazard && kind != ObjKind::Solid &&
+                kind != ObjKind::SlopeHazard && kind != ObjKind::SlopeSolid) {
+                return;
+            }
+            if (!pointInConvexPolygon(dot, poly, n)) return;
+            noteDeathLog(layer, kind, obj, minEdgeDistance(dot, poly, n));
+            (void)dead;
+            for (int i = 1; i + 1 < n; i++) {
+                pushTriangle(m_hotVerts, poly[0], poly[i], poly[i + 1],
+                             ccColor4B{ 255, 255, 255, 255 });
+            }
+        }
+
+        void captureHotDisk(
+            ZoneLayer layer, ObjKind kind, GameObject* obj,
+            CCPoint center, float radius,
+            CCPoint dot, bool dead
+        ) {
+            if (!m_cfg.hotZoneHighlight || radius <= 0.01f) return;
+            float d = ccpDistance(dot, center);
+            if (d > radius) return;
+            noteDeathLog(layer, kind, obj, radius - d);
+            (void)dead;
+            emitFilledCircle(m_hotVerts, center, radius, ccColor4B{ 255, 255, 255, 255 });
+        }
+
+        void finishDeathLog(CCPoint const& dot, bool dead) {
+            if (!m_deathLogArmed) return;
+            (void)dot;
+            if (!dead) {
+                m_deathLogArmed = false;
+                return;
+            }
+            std::string path = Mod::get()->getSaveDir() + "/death_log.csv";
+            FILE* f = fopen(path.c_str(), "a");
+            if (f) {
+                if (ftell(f) == 0) {
+                    // zoneKind: 1=Hazard, 2=Solid, 4=SlopeHazard, 5=SlopeSolid
+                    fprintf(f, "time,player,objectID,zoneKind,distToEdge,inside\n");
+                }
+                if (m_deathLogFound) {
+                    fprintf(f, "%.3f,%d,%d,%d,%.3f,1\n",
+                        static_cast<double>(m_hotClock), m_deathLogPlayer,
+                        m_deathLogObjID, m_deathLogKind,
+                        static_cast<double>(m_deathLogBestDist));
+                } else {
+                    fprintf(f, "%.3f,%d,0,0,-1.000,0\n",
+                        static_cast<double>(m_hotClock), m_deathLogPlayer);
+                }
+                fclose(f);
+            }
+            m_deathLogArmed = false;
+        }
+
+        // -----------------------------------------------------------------
+        // Построение зоны одного объекта. Расширение (exHW/exHH) — половины
+        // бокса игрока (внешний / внутренний), уже вычислены в morph state.
+        // Точка игрока (центр) оказывается ровно на краю зоны в момент
+        // смерти и НИКОГДА не попадает внутрь живым игроком.
+        // -----------------------------------------------------------------
         void appendObjectZone(
             GameObject* obj,
             ObjKind kind,
             ZoneLayer layer,
-            float hw, float hh,
+            PlayerMorphState const& st,
+            PlayerObject* player,
+            bool fixRadius,
+            CCPoint dot,
+            bool dotDead,
             ccColor4B fillCol,
             ccColor4B outCol
         ) {
             auto& fillBuf = m_fillVerts[layer];
             auto& outBuf  = m_outlineVerts[layer];
             bool doOut = m_cfg.zoneOutline && m_cfg.outlineOpacity > 0 && m_cfg.outlineWidth > 0.01f;
-            float ow = doOut ? m_cfg.outlineWidth : 0.f;
 
-            // Заливка сдвинута внутрь: внешний край обводки = точная граница смерти
-            float fillHW = std::max(0.f, hw - ow);
-            float fillHH = std::max(0.f, hh - ow);
+            bool isSlope = (kind == ObjKind::SlopeHazard || kind == ObjKind::SlopeSolid);
+            // Слоупы обоих видов коллидируют ВНЕШНИМ боксом (катание по
+            // наклонной и краш в стену): центр игрока при катании едет ровно
+            // по границе "треугольник + внешний бокс" (support бокса по
+            // нормали совпадает с дистанцией катания). Блоки — внутренний.
+            float exHW = st.hazardHW;
+            float exHH = st.hazardHH;
+            if (kind == ObjKind::Solid) {
+                exHW = st.solidHW;
+                exHH = st.solidHH;
+            }
+            if (kind == ObjKind::Orb || kind == ObjKind::Interactive) {
+                exHW = st.interHW;
+                exHH = st.interHH;
+            }
 
-            // 1. Треугольные уклоны (Slope) — точные 3 вершины с учётом flip и любого поворота
-            if (kind == ObjKind::SlopeHazard || kind == ObjKind::SlopeSolid) {
+            // ИСПРАВЛЕНО: ширина обводки ограничивается реальным расширением,
+            // чтобы заливка не вырождалась при маленьких зонах (волна/мини).
+            float ow = doOut ? std::min(m_cfg.outlineWidth, std::min(exHW, exHH) * 0.45f) : 0.f;
+
+            // "Тепло" близости (настройка proximity-heat): чем дальше зона
+            // от точки игрока, тем прозрачнее заливка — взгляд цепляется
+            // за релевантное. Позиция объекта как центр зоны — достаточное
+            // приближение (расширение зоны < 30 единиц).
+            if (m_cfg.proximityHeat) {
+                float d = ccpDistance(dot, obj->getRealPosition());
+                float heat = std::clamp(1.f - d / 900.f, 0.45f, 1.f);
+                fillCol.a = static_cast<GLubyte>(fillCol.a * heat);
+            }
+
+            // 1. Слоупы: треугольник (диагональ полупрямоугольника, угол =
+            //    atan(h/w) как в GD) плюс бокс игрока. Катание по слоупу
+            //    коллидирует внешним боксом, и центр игрока едет ровно по
+            //    границе этой зоны — ИСПРАВЛЕНО: раньше брали внутренний
+            //    бокс (0.3x), и точка умирала на слоупе ВНЕ зоны.
+            if (isSlope) {
                 CCPoint tri[3];
                 getSlopeTriangle(obj, tri);
+                CCPoint hull[64];
+                int nHull = 0;
+                float fillHW = std::max(0.f, exHW - ow);
+                float fillHH = std::max(0.f, exHH - ow);
                 if (doOut) {
-                    emitPolygonMinkowski(fillBuf, tri, 3, fillHW, fillHH, fillCol);
-                    emitPolygonMinkowski(outBuf, tri, 3, hw, hh, outCol);
+                    emitBoxMinkowski(outBuf, tri, 3, exHW, exHH, outCol, hull, &nHull);
+                    emitBoxMinkowski(fillBuf, tri, 3, fillHW, fillHH, fillCol);
                 } else {
-                    emitPolygonMinkowski(fillBuf, tri, 3, hw, hh, fillCol);
+                    emitBoxMinkowski(fillBuf, tri, 3, exHW, exHH, fillCol, hull, &nHull);
                 }
+                captureHot(layer, kind, obj, hull, nHull, dot, dotDead);
                 return;
             }
 
-            // 2. Круглые объекты (пилы) — поворот не влияет на круг
+            // 2. Круглые опасности (пилы, m_objectRadius > 0) — ТОЧНЫЙ КРУГ.
+            //    GD (playerIntersectsCircle, включён по умолчанию через
+            //    "Fix Radius Collision"): смерть = dist(центр, центр) <= R +
+            //    (ширина rect игрока)/2. Раньше рисовался скруглённый
+            //    прямоугольник, который на диагоналях выпирал за реальную
+            //    зону смерти — точка попадала внутрь живым игроком.
             float R = obj->getObjectRadius();
             if (R > 0.f) {
-                CCRect rect = obj->getObjectRect();
-                float cx = rect.getMidX();
-                float cy = rect.getMidY();
+                CCPoint center = obj->getRealPosition();
+                if (fixRadius) {
+                    float zoneR = R + exHW;
+                    if (doOut) {
+                        emitFilledCircle(outBuf, center, zoneR, outCol);
+                        emitFilledCircle(fillBuf, center, std::max(0.f, zoneR - ow), fillCol);
+                    } else {
+                        emitFilledCircle(fillBuf, center, zoneR, fillCol);
+                    }
+                    captureHotDisk(layer, kind, obj, center, zoneR, dot, dotDead);
+                    return;
+                }
+                // Legacy-режим (Fix Radius Collision выключен):
+                // objectIntersectsCircle — центр объекта внутри rect игрока
+                // или угол rect игрока в радиусе R от центра объекта.
+                // Точная зона = rect(C) плюс 4 диска по углам бокса игрока.
+                float fillR = std::max(0.f, R - ow);
+                bool hotLegacy = m_cfg.hotZoneHighlight &&
+                    ((dot.x >= center.x - exHW && dot.x <= center.x + exHW &&
+                      dot.y >= center.y - exHH && dot.y <= center.y + exHH) ||
+                     ccpDistance(dot, ccp(center.x + exHW, center.y + exHH)) <= R ||
+                     ccpDistance(dot, ccp(center.x - exHW, center.y + exHH)) <= R ||
+                     ccpDistance(dot, ccp(center.x + exHW, center.y - exHH)) <= R ||
+                     ccpDistance(dot, ccp(center.x - exHW, center.y - exHH)) <= R);
+                if (hotLegacy) {
+                    noteDeathLog(layer, kind, obj,
+                        std::min(R - ccpDistance(dot, ccp(center.x + exHW, center.y + exHH)),
+                                 R - ccpDistance(dot, ccp(center.x - exHW, center.y - exHH))));
+                }
                 if (doOut) {
-                    float fillR = std::max(0.f, R - ow);
-                    emitRoundedRectMinkowski(fillBuf, cx, cy, fillR, hw, hh, fillCol);
-                    emitRoundedRectMinkowski(outBuf, cx, cy, R, hw, hh, outCol);
+                    for (int sx = -1; sx <= 1; sx += 2) {
+                        for (int sy = -1; sy <= 1; sy += 2) {
+                            emitFilledCircle(outBuf, ccp(center.x + sx * exHW, center.y + sy * exHH), R, outCol);
+                        }
+                    }
+                    pushQuad(outBuf,
+                        center.x - exHW, center.y - exHH,
+                        center.x + exHW, center.y + exHH, outCol);
+                    for (int sx = -1; sx <= 1; sx += 2) {
+                        for (int sy = -1; sy <= 1; sy += 2) {
+                            emitFilledCircle(fillBuf, ccp(center.x + sx * exHW, center.y + sy * exHH), fillR, fillCol);
+                        }
+                    }
+                    pushQuad(fillBuf,
+                        center.x - (exHW - ow), center.y - (exHH - ow),
+                        center.x + (exHW - ow), center.y + (exHH - ow), fillCol);
                 } else {
-                    emitRoundedRectMinkowski(fillBuf, cx, cy, R, hw, hh, fillCol);
+                    for (int sx = -1; sx <= 1; sx += 2) {
+                        for (int sy = -1; sy <= 1; sy += 2) {
+                            emitFilledCircle(fillBuf, ccp(center.x + sx * exHW, center.y + sy * exHH), R, fillCol);
+                        }
+                    }
+                    pushQuad(fillBuf,
+                        center.x - exHW, center.y - exHH,
+                        center.x + exHW, center.y + exHH, fillCol);
+                }
+                if (hotLegacy) {
+                    for (int sx = -1; sx <= 1; sx += 2) {
+                        for (int sy = -1; sy <= 1; sy += 2) {
+                            emitFilledCircle(m_hotVerts, ccp(center.x + sx * exHW, center.y + sy * exHH), R,
+                                             ccColor4B{ 255, 255, 255, 255 });
+                        }
+                    }
+                    pushQuad(m_hotVerts,
+                        center.x - exHW, center.y - exHH,
+                        center.x + exHW, center.y + exHH,
+                        ccColor4B{ 255, 255, 255, 255 });
                 }
                 return;
             }
 
-            // 3. Осевой хитбокс (0°/90°/180°/270° без перекоса и !m_isOriented):
-            // getObjectRect() в GD уже содержит точный повёрнутый хитбокс
-            float rotX = obj->getRotationX();
-            float rotY = obj->getRotationY();
-            if (!checkIsOriented(obj) && isExactRightAngle(rotX, rotY)) {
-                CCRect rect = obj->getObjectRect();
+            // 3. Повёрнутый на произвольный угол объект (m_shouldUseOuterOb —
+            //    флаг GD из updateIsOriented; раньше код проверял несуществующее
+            //    m_isOriented, и все повёрнутые объекты шли по неверной ветке).
+            if (checkShouldUseOuterOb(obj)) {
+                CCRect baseRect = obj->getObjectRect();
+                CCPoint obbCorners[4];
+                if (!tryGetObjectOBBCorners(obj, obbCorners) || !isValidQuad(obbCorners)) {
+                    obbCorners[0] = ccp(baseRect.getMinX(), baseRect.getMinY());
+                    obbCorners[1] = ccp(baseRect.getMaxX(), baseRect.getMinY());
+                    obbCorners[2] = ccp(baseRect.getMaxX(), baseRect.getMaxY());
+                    obbCorners[3] = ccp(baseRect.getMinX(), baseRect.getMaxY());
+                }
+
+                if (kind == ObjKind::Hazard && player) {
+                    // AABB-область: rect объекта (не повёрнут) + бокс игрока —
+                    // именно это GD проверяет первым шагом в checkCollisions.
+                    CCPoint regionA[4] = {
+                        ccp(baseRect.getMinX() - exHW, baseRect.getMinY() - exHH),
+                        ccp(baseRect.getMaxX() + exHW, baseRect.getMinY() - exHH),
+                        ccp(baseRect.getMaxX() + exHW, baseRect.getMaxY() + exHH),
+                        ccp(baseRect.getMinX() - exHW, baseRect.getMaxY() + exHH)
+                    };
+
+                    // OBB-область: OBB объекта + реальный OBB игрока (тот же
+                    // вызов player->getOrientedBox(), что и в checkCollisions).
+                    // Офсеты углов OBB игрока берутся относительно его центра.
+                    CCPoint playerObb[4];
+                    if (!tryGetObjectOBBCorners(player, playerObb)) {
+                        auto pf = player->getObjectRect();
+                        playerObb[0] = ccp(pf.getMinX(), pf.getMinY());
+                        playerObb[1] = ccp(pf.getMaxX(), pf.getMinY());
+                        playerObb[2] = ccp(pf.getMaxX(), pf.getMaxY());
+                        playerObb[3] = ccp(pf.getMinX(), pf.getMaxY());
+                    }
+                    auto pr = player->getObjectRect();
+                    float pcx = pr.getMidX();
+                    float pcy = pr.getMidY();
+
+                    CCPoint sums[16];
+                    int n = 0;
+                    for (int i = 0; i < 4; i++) {
+                        for (int j = 0; j < 4; j++) {
+                            sums[n++] = ccp(obbCorners[i].x + playerObb[j].x - pcx,
+                                            obbCorners[i].y + playerObb[j].y - pcy);
+                        }
+                    }
+                    CCPoint regionB[64];
+                    int nB = convexHull(sums, n, regionB);
+
+                    if (nB >= 3) {
+                        CCPoint zone[64];
+                        int nZone = clipConvex(regionA, 4, regionB, nB, zone);
+                        if (nZone >= 3) {
+                            CCPoint fillPoly[64];
+                            bool haveFill = false;
+                            if (doOut) {
+                                haveFill = insetConvexPolygon<64>(zone, nZone, ow, fillPoly);
+                                pushConvexFan(outBuf, zone, nZone, outCol);
+                            }
+                            if (!haveFill) {
+                                for (int i = 0; i < nZone; i++) fillPoly[i] = zone[i];
+                            }
+                            pushConvexFan(fillBuf, fillPoly, nZone, fillCol);
+                            captureHot(layer, kind, obj, zone, nZone, dot, dotDead);
+                        }
+                    }
+                    return;
+                }
+
+                // Повёрнутые блоки / интерактив: OBB + бокс игрока (краш
+                // блока — по внутреннему боксу; GD для повёрнутых объектов
+                // проверяет OBB, поэтому основание — OBB объекта).
+                CCPoint solidHull[64];
+                int nSolidHull = 0;
+                float fillHW = std::max(0.f, exHW - ow);
+                float fillHH = std::max(0.f, exHH - ow);
                 if (doOut) {
-                    pushQuad(
-                        fillBuf,
-                        rect.getMinX() - fillHW, rect.getMinY() - fillHH,
-                        rect.getMaxX() + fillHW, rect.getMaxY() + fillHH,
-                        fillCol
-                    );
-                    pushQuad(
-                        outBuf,
-                        rect.getMinX() - hw, rect.getMinY() - hh,
-                        rect.getMaxX() + hw, rect.getMaxY() + hh,
-                        outCol
-                    );
+                    emitBoxMinkowski(outBuf, obbCorners, 4, exHW, exHH, outCol, solidHull, &nSolidHull);
+                    emitBoxMinkowski(fillBuf, obbCorners, 4, fillHW, fillHH, fillCol);
                 } else {
-                    pushQuad(
-                        fillBuf,
-                        rect.getMinX() - hw, rect.getMinY() - hh,
-                        rect.getMaxX() + hw, rect.getMaxY() + hh,
-                        fillCol
-                    );
+                    emitBoxMinkowski(fillBuf, obbCorners, 4, exHW, exHH, fillCol, solidHull, &nSolidHull);
+                }
+                captureHot(layer, kind, obj, solidHull, nSolidHull, dot, dotDead);
+                return;
+            }
+
+            // 4. Рамка триггера в редакторе: точный rect, обводка СНАРУЖИ
+            //    (расширение +ow), чтобы кольцо не съедалось заливкой.
+            if (kind == ObjKind::EditorTriggerBox) {
+                CCRect rect = obj->getObjectRect();
+                pushQuad(fillBuf, rect.getMinX(), rect.getMinY(), rect.getMaxX(), rect.getMaxY(), fillCol);
+                if (doOut) {
+                    pushQuad(outBuf,
+                        rect.getMinX() - ow, rect.getMinY() - ow,
+                        rect.getMaxX() + ow, rect.getMaxY() + ow, outCol);
                 }
                 return;
             }
 
-            // 4. Повёрнутый на произвольный угол / Rotate Trigger / oriented объект:
-            // берём реальный OBB2D хитбокса и строим сумму Минковского
-            CCPoint corners[4];
-            getObjectHitboxCorners(obj, corners);
-
+            // 5. Осевой хитбокс (0°/90°/180°/270°): getObjectRect() — точный
+            //    rect, которым GD коллидирует (включая swap w/h для
+            //    поворотов на 90°/270° через m_isRotationAligned).
+            CCRect rect = obj->getObjectRect();
+            float fillHW = std::max(0.f, exHW - ow);
+            float fillHH = std::max(0.f, exHH - ow);
+            CCPoint zoneQuad[4] = {
+                ccp(rect.getMinX() - exHW, rect.getMinY() - exHH),
+                ccp(rect.getMaxX() + exHW, rect.getMinY() - exHH),
+                ccp(rect.getMaxX() + exHW, rect.getMaxY() + exHH),
+                ccp(rect.getMinX() - exHW, rect.getMaxY() + exHH)
+            };
             if (doOut) {
-                emitPolygonMinkowski(fillBuf, corners, 4, fillHW, fillHH, fillCol);
-                emitPolygonMinkowski(outBuf, corners, 4, hw, hh, outCol);
+                pushQuad(outBuf,
+                    rect.getMinX() - exHW, rect.getMinY() - exHH,
+                    rect.getMaxX() + exHW, rect.getMaxY() + exHH,
+                    outCol
+                );
+                pushQuad(fillBuf,
+                    rect.getMinX() - fillHW, rect.getMinY() - fillHH,
+                    rect.getMaxX() + fillHW, rect.getMaxY() + fillHH,
+                    fillCol
+                );
             } else {
-                emitPolygonMinkowski(fillBuf, corners, 4, hw, hh, fillCol);
+                pushQuad(fillBuf,
+                    rect.getMinX() - exHW, rect.getMinY() - exHH,
+                    rect.getMaxX() + exHW, rect.getMaxY() + exHH,
+                    fillCol
+                );
             }
+            captureHot(layer, kind, obj, zoneQuad, 4, dot, dotDead);
         }
 
         void emitTrailRibbon(
@@ -978,17 +1486,21 @@ namespace {
             }
         }
 
-        void emitPlayerPinpointDot(PlayerObject* p, ccColor3B outerColor, float cameraScale) {
+        void emitPlayerPinpointDot(PlayerObject* p, ccColor3B outerColor, float cameraScale, float innerHW) {
             if (!p) return;
             auto pr = p->getObjectRect();
             if (pr.size.width <= 0.f || pr.size.height <= 0.f) return;
 
             CCPoint center = ccp(pr.getMidX(), pr.getMidY());
 
-            float scaleBoost = (cameraScale < 0.6f && cameraScale > 0.02f) ? (0.6f / cameraScale) : 1.f;
-            float outerR = m_cfg.dotSize * scaleBoost;
-            float haloR  = outerR + (0.35f * scaleBoost);
-            float innerR = std::max(0.25f * scaleBoost, outerR * m_cfg.pinpointRatio);
+            // ИСПРАВЛЕНО: boost ограничен. Раньше при зеркальном портале
+            // (анимация переворота прогоняет масштаб m_objectLayer через 0)
+            // и при сильном зуме точка раздувалась до огромного размера.
+            float boost = (cameraScale < 0.6f && cameraScale > 0.02f) ? (0.6f / cameraScale) : 1.f;
+            boost = std::clamp(boost, 1.f, 2.5f);
+            float outerR = m_cfg.dotSize * boost;
+            float haloR  = outerR + (0.35f * boost);
+            float innerR = std::max(0.25f * boost, outerR * m_cfg.pinpointRatio);
 
             int luma = (outerColor.r * 299 + outerColor.g * 587 + outerColor.b * 114) / 1000;
             ccColor4B innerCol = (luma > 110)
@@ -998,6 +1510,21 @@ namespace {
             emitFilledCircle(m_fgVerts, center, haloR, ccColor4B{ 0, 0, 0, 175 });
             emitFilledCircle(m_fgVerts, center, outerR, ccColor4B{ outerColor.r, outerColor.g, outerColor.b, 255 });
             emitFilledCircle(m_fgVerts, center, innerR, innerCol);
+
+            // Опциональная рамка внутреннего (блок-краш) бокса вокруг точки —
+            // видно и "якорь смерти" (точку), и бокс краша о блоки.
+            if (m_cfg.showInnerBox && innerHW > 0.3f) {
+                float t = std::max(0.35f, 0.18f * boost);
+                float x0 = center.x - innerHW;
+                float x1 = center.x + innerHW;
+                float y0 = center.y - innerHW;
+                float y1 = center.y + innerHW;
+                ccColor4B boxCol{ outerColor.r, outerColor.g, outerColor.b, 170 };
+                pushQuad(m_fgVerts, x0, y0 - t, x1, y0, boxCol);
+                pushQuad(m_fgVerts, x0, y1, x1, y1 + t, boxCol);
+                pushQuad(m_fgVerts, x0 - t, y0, x0, y1, boxCol);
+                pushQuad(m_fgVerts, x1, y0, x1 + t, y1, boxCol);
+            }
         }
 
         void buildFrameGeometry() {
@@ -1006,6 +1533,7 @@ namespace {
                 m_outlineVerts[i].clear();
             }
             m_fgVerts.clear();
+            m_hotVerts.clear();
 
             if (!m_gameLayer || !m_gameLayer->m_objectLayer) return;
 
@@ -1024,6 +1552,12 @@ namespace {
             auto* objLayer = m_gameLayer->m_objectLayer;
             auto winSize = CCDirector::sharedDirector()->getWinSize();
 
+            // Область видимости в координатах уровня. convertToNodeSpace
+            // учитывает ВСЮ трансформацию m_objectLayer — масштаб камеры,
+            // её поворот (триггер камеры) и зеркальный флип (scaleX = -1),
+            // поэтому зоны и точка всегда совпадают с экранным положением
+            // объектов. Оверлей — потомок m_objectLayer, так что все
+            // трансформации применяются к нему синхронно с объектами.
             CCPoint scr[4] = {
                 objLayer->convertToNodeSpace(ccp(0.f, 0.f)),
                 objLayer->convertToNodeSpace(ccp(winSize.width, 0.f)),
@@ -1047,8 +1581,6 @@ namespace {
             }
 
             bool hasDual = m_gameLayer->m_gameState.m_isDualMode && m_gameLayer->m_player2 && !isEditMode;
-            bool p1Wave = m_gameLayer->m_player1 && m_gameLayer->m_player1->m_isDart;
-            bool p2Wave = hasDual && m_gameLayer->m_player2->m_isDart;
 
             bool asymHazard = hasDual && (
                 std::abs(m_p1State.hazardHW - m_p2State.hazardHW) > 0.25f ||
@@ -1056,8 +1588,7 @@ namespace {
             );
             bool asymSolid = hasDual && (
                 std::abs(m_p1State.solidHW - m_p2State.solidHW) > 0.25f ||
-                std::abs(m_p1State.solidHH - m_p2State.solidHH) > 0.25f ||
-                (p1Wave != p2Wave)
+                std::abs(m_p1State.solidHH - m_p2State.solidHH) > 0.25f
             );
 
             GLubyte fillA = static_cast<GLubyte>(m_cfg.zoneOpacity);
@@ -1095,10 +1626,32 @@ namespace {
             float broadMinY = minY - kBroadPad;
             float broadMaxY = maxY + kBroadPad;
 
+            // Защита от перегрузки GPU на огромных уровнях: предохранитель
+            // по общему числу вершин зон за кадр.
+            constexpr size_t kMaxZoneVerts = 240000;
+
+            // ИСПРАВЛЕНО: раньше в maxInflate не входили хазарды/интерактив
+            // второго игрока — зоны P2 могли отсекаться на краю экрана.
             float maxInflate = std::max({
                 m_p1State.hazardHW, m_p1State.solidHW, m_p1State.interHW,
-                m_p2State.solidHW, 20.f
+                m_p2State.hazardHW, m_p2State.solidHW, 20.f
             });
+
+            bool fixRadius = checkFixRadiusCollision(m_gameLayer);
+
+            // Точки игроков (центры их внешних rect) и признаки смерти.
+            CCPoint dot1 = getPlayerDot(m_gameLayer->m_player1);
+            CCPoint dot2 = hasDual ? getPlayerDot(m_gameLayer->m_player2) : dot1;
+            bool dead1 = m_gameLayer->m_player1 && m_gameLayer->m_player1->m_isDead;
+            bool dead2 = hasDual && m_gameLayer->m_player2 && m_gameLayer->m_player2->m_isDead;
+
+            // Орб/интерактив-зоны активируются ЛЮБЫМ игроком, поэтому в
+            // дуале расширение берётся по большему боксу (объединение зон).
+            PlayerMorphState mergedInter = m_p1State;
+            if (hasDual) {
+                mergedInter.interHW = std::max(m_p1State.interHW, m_p2State.interHW);
+                mergedInter.interHH = std::max(m_p1State.interHH, m_p2State.interHH);
+            }
 
             if (m_gameLayer->m_objects && (fillA > 0 || (m_cfg.zoneOutline && outA > 0))) {
                 for (auto* obj : CCArrayExt<GameObject*>(m_gameLayer->m_objects)) {
@@ -1114,7 +1667,9 @@ namespace {
                     if (obj == m_gameLayer->m_player1 || obj == m_gameLayer->m_player2) continue;
                     if (!isEditMode && obj->m_isGroupDisabled) continue;
 
-                    ObjKind kind = classifyObject(obj, isEditor, p1Wave || p2Wave, m_cfg);
+                    if (totalZoneVerts() > kMaxZoneVerts) break;
+
+                    ObjKind kind = classifyObject(obj, isEditor, m_cfg);
                     if (kind == ObjKind::None) continue;
 
                     auto r = obj->getObjectRect();
@@ -1129,59 +1684,55 @@ namespace {
                         case ObjKind::SlopeHazard:
                             appendObjectZone(
                                 obj, kind, LayerHazardP1,
-                                m_p1State.hazardHW, m_p1State.hazardHH,
-                                hazFill1, hazOut1
+                                m_p1State, m_gameLayer->m_player1, fixRadius,
+                                dot1, dead1, hazFill1, hazOut1
                             );
                             if (asymHazard) {
                                 appendObjectZone(
                                     obj, kind, LayerHazardP2,
-                                    m_p2State.hazardHW, m_p2State.hazardHH,
-                                    hazFill2, hazOut2
+                                    m_p2State, m_gameLayer->m_player2, fixRadius,
+                                    dot2, dead2, hazFill2, hazOut2
                                 );
                             }
                             break;
 
                         case ObjKind::Solid:
-                        case ObjKind::SlopeSolid: {
-                            bool isBreakable = (static_cast<int>(obj->m_objectType) == 20);
-                            if (!isBreakable || p1Wave) {
-                                appendObjectZone(
-                                    obj, kind, LayerSolidP1,
-                                    m_p1State.solidHW, m_p1State.solidHH,
-                                    solFill1, solOut1
-                                );
-                            }
-                            if (asymSolid && (!isBreakable || p2Wave)) {
+                        case ObjKind::SlopeSolid:
+                            appendObjectZone(
+                                obj, kind, LayerSolidP1,
+                                m_p1State, m_gameLayer->m_player1, fixRadius,
+                                dot1, dead1, solFill1, solOut1
+                            );
+                            if (asymSolid) {
                                 appendObjectZone(
                                     obj, kind, LayerSolidP2,
-                                    m_p2State.solidHW, m_p2State.solidHH,
-                                    solFill2, solOut2
+                                    m_p2State, m_gameLayer->m_player2, fixRadius,
+                                    dot2, dead2, solFill2, solOut2
                                 );
                             }
                             break;
-                        }
 
                         case ObjKind::Orb:
                             appendObjectZone(
                                 obj, kind, LayerOrb,
-                                m_p1State.interHW, m_p1State.interHH,
-                                orbFill, orbOut
+                                mergedInter, m_gameLayer->m_player1, fixRadius,
+                                dot1, dead1, orbFill, orbOut
                             );
                             break;
 
                         case ObjKind::Interactive:
                             appendObjectZone(
                                 obj, kind, LayerInteractive,
-                                m_p1State.interHW, m_p1State.interHH,
-                                intFill, intOut
+                                mergedInter, m_gameLayer->m_player1, fixRadius,
+                                dot1, dead1, intFill, intOut
                             );
                             break;
 
                         case ObjKind::EditorTriggerBox:
                             appendObjectZone(
                                 obj, kind, LayerInteractive,
-                                0.f, 0.f,
-                                intFill, intOut
+                                mergedInter, m_gameLayer->m_player1, fixRadius,
+                                dot1, dead1, intFill, intOut
                             );
                             break;
 
@@ -1189,6 +1740,14 @@ namespace {
                             break;
                     }
                 }
+            }
+
+            // CSV-лог смерти: после кадра пишем расстояние от точки до края
+            // зоны смерти (0 = точность идеальна).
+            if (m_deathLogArmed) {
+                bool d = (m_deathLogPlayer == 2) ? dead2 : dead1;
+                CCPoint const& dd = (m_deathLogPlayer == 2) ? dot2 : dot1;
+                finishDeathLog(dd, d);
             }
 
             if (m_cfg.showTrail) {
@@ -1200,9 +1759,9 @@ namespace {
             }
 
             if (!isEditMode) {
-                emitPlayerPinpointDot(m_gameLayer->m_player1, m_cfg.p1DotColor, camScale);
+                emitPlayerPinpointDot(m_gameLayer->m_player1, m_cfg.p1DotColor, camScale, m_p1State.solidHW);
                 if (hasDual) {
-                    emitPlayerPinpointDot(m_gameLayer->m_player2, m_cfg.p2DotColor, camScale);
+                    emitPlayerPinpointDot(m_gameLayer->m_player2, m_cfg.p2DotColor, camScale, m_p2State.solidHW);
                 }
             }
         }
@@ -1260,6 +1819,10 @@ namespace {
                         if (m_fillVerts[i].empty() && m_outlineVerts[i].empty()) continue;
                         GLint refVal = i + 1;
 
+                        // Стенсил-трюк: заливка пишет ref-значение, обводка
+                        // рисуется только там, где стенсил ещё не занят —
+                        // из расширенной формы обводки виден ровно тонкий
+                        // контур-кольцо между границей зоны и заливкой.
                         glStencilFunc(GL_NOTEQUAL, refVal, 0xFF);
                         glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
                         drawBuffer(m_fillVerts[i]);
@@ -1270,11 +1833,25 @@ namespace {
                         glDisable(GL_STENCIL_TEST);
                     }
                 } else {
+                    // ИСПРАВЛЕНО: без стенсила рисуем СНАЧАЛА обводку, потом
+                    // заливку. Прежний порядок (заливка -> обводка) приводил
+                    // к тому, что сплошная форма обводки накрывала заливку.
                     for (int i = 0; i < LayerCount; i++) {
-                        drawBuffer(m_fillVerts[i]);
                         drawBuffer(m_outlineVerts[i]);
+                        drawBuffer(m_fillVerts[i]);
                     }
                 }
+            }
+
+            // "Горячая" зона (точка игрока внутри зоны смерти): белая
+            // пульсация поверх всего. При смерти это момент гибели; если
+            // пульсация видна при ЖИВОМ игроке — мод нашёл расхождение
+            // с реальной механикой GD (полезный диагностический сигнал).
+            if (!m_hotVerts.empty()) {
+                float pulse = 0.5f + 0.5f * std::sin(m_hotClock * 9.f);
+                GLubyte a = static_cast<GLubyte>(120.f + 135.f * pulse);
+                for (auto& v : m_hotVerts) v.a = a;
+                drawBuffer(m_hotVerts);
             }
 
             drawBuffer(m_fgVerts);
@@ -1297,6 +1874,30 @@ namespace {
 // ---------------------------------------------------------------------
 // Хуки слоёв игры, редактора и меню паузы
 // ---------------------------------------------------------------------
+
+// Смерть игрока: взводим CSV-лог (если включён). playerDestroyed имеет
+// адреса на всех платформах, в отличие от GJBaseGameLayer::destroyPlayer
+// (тот помечен "= inline" и ненадёжен для хука).
+class $modify(IHPlayerDeath, PlayerObject) {
+    void playerDestroyed(bool noEffects) {
+        PlayerObject::playerDestroyed(noEffects);
+        if (!getSettingSafe<bool>("death-log", false)) return;
+
+        GJBaseGameLayer* layer = nullptr;
+        if (auto* pl = PlayLayer::get()) layer = pl;
+        else if (auto* el = LevelEditorLayer::get()) layer = el;
+        if (!layer) return;
+
+        if (auto* ov = ensureOverlay(layer)) {
+            ov->m_deathLogArmed = true;
+            ov->m_deathLogPlayer = (this == layer->m_player2) ? 2 : 1;
+            ov->m_deathLogFound = false;
+            ov->m_deathLogBestDist = 1e9f;
+            ov->m_deathLogObjID = 0;
+            ov->m_deathLogKind = 0;
+        }
+    }
+};
 
 class $modify(IHBaseGameLayer, GJBaseGameLayer) {
     void update(float dt) {

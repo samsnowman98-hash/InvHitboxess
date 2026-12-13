@@ -199,86 +199,164 @@ namespace {
         return true;
     }
 
+    template <typename T>
+    bool checkIsOriented(T* obj) {
+        if constexpr (requires { obj->m_isOriented; }) {
+            return obj->m_isOriented;
+        }
+        return false;
+    }
+
+    template <typename T>
+    bool extractOBBCorners(T* obb, CCPoint out[4]) {
+        if (!obb) return false;
+        if constexpr (requires { obb->m_p1_1; obb->m_p1_2; obb->m_p1_3; obb->m_p1_4; }) {
+            out[0] = obb->m_p1_1;
+            out[1] = obb->m_p1_2;
+            out[2] = obb->m_p1_3;
+            out[3] = obb->m_p1_4;
+            return true;
+        } else if constexpr (requires { obb->m_corners; }) {
+            for (int i = 0; i < 4; i++) out[i] = obb->m_corners[i];
+            return true;
+        }
+        return false;
+    }
+
     // -----------------------------------------------------------------
-    // ГЕОМЕТРИЯ: истинный неповёрнутый хитбокс + корректное вращение
+    // ГЕОМЕТРИЯ: точный хитбокс с учётом любых поворотов и Rotate Trigger
     // -----------------------------------------------------------------
 
-    // getObjectRect() в 2.2 для повёрнутого объекта возвращает УЖЕ ПОВЁРНУТЫЙ AABB.
-    // Чтобы получить честный неповёрнутый хитбокс (с реальными смещениями и
-    // сжатием шипов), обнуляем поворот через штатные виртуальные сеттеры,
-    // снимаем rect и сразу восстанавливаем. Работает и для Rotate Trigger.
-    CCRect getTrueUnrotatedRect(GameObject* obj) {
+    float normalizeAngle360(float deg) {
+        float a = std::fmod(deg, 360.f);
+        if (a < 0.f) a += 360.f;
+        return a;
+    }
+
+    // true, если объект не скошен и повёрнут строго на угол, кратный 90° (0/90/180/270)
+    bool isExactRightAngle(float rotX, float rotY) {
+        float nx = normalizeAngle360(rotX);
+        float ny = normalizeAngle360(rotY);
+        float diff = std::abs(nx - ny);
+        if (diff > 180.f) diff = 360.f - diff;
+        if (diff > 0.05f) return false;
+
+        float mod90 = std::fmod(nx, 90.f);
+        return (mod90 < 0.05f) || (90.f - mod90 < 0.05f);
+    }
+
+    bool isValidQuad(CCPoint const q[4]) {
+        float minX = std::min({ q[0].x, q[1].x, q[2].x, q[3].x });
+        float maxX = std::max({ q[0].x, q[1].x, q[2].x, q[3].x });
+        float minY = std::min({ q[0].y, q[1].y, q[2].y, q[3].y });
+        float maxY = std::max({ q[0].y, q[1].y, q[2].y, q[3].y });
+        return (maxX - minX) > 0.01f || (maxY - minY) > 0.01f;
+    }
+
+    // Поворот/перекос точки вокруг pivot по конвенции Cocos2d-x (rot > 0 = по часовой)
+    CCPoint rotatePointAroundCW(CCPoint pt, CCPoint pivot, float rotXDeg, float rotYDeg) {
+        float radX = rotXDeg * kPi / 180.f;
+        float radY = rotYDeg * kPi / 180.f;
+        float dx = pt.x - pivot.x;
+        float dy = pt.y - pivot.y;
+        return ccp(
+            pivot.x + dx * std::cos(radY) + dy * std::sin(radX),
+            pivot.y - dx * std::sin(radY) + dy * std::cos(radX)
+        );
+    }
+
+    // Фоллбэк на случай, если OBB2D недоступен для повёрнутого объекта
+    CCRect getUnrotatedRectFallback(GameObject* obj) {
         float savedRX = obj->getRotationX();
         float savedRY = obj->getRotationY();
         if (std::abs(savedRX) < 0.001f && std::abs(savedRY) < 0.001f) {
             return obj->getObjectRect();
         }
-        obj->setRotationX(0.f);
-        obj->setRotationY(0.f);
+        obj->setRotation(0.f);
+        if constexpr (requires { obj->m_objectRectDirty; }) {
+            obj->m_objectRectDirty = true;
+        }
         CCRect r = obj->getObjectRect();
-        obj->setRotationX(savedRX);
-        obj->setRotationY(savedRY);
+        if (std::abs(savedRX - savedRY) < 0.001f) {
+            obj->setRotation(savedRX);
+        } else {
+            obj->setRotationX(savedRX);
+            obj->setRotationY(savedRY);
+        }
+        if constexpr (requires { obj->m_objectRectDirty; }) {
+            obj->m_objectRectDirty = true;
+        }
         return r;
     }
 
-    // Поворот точки вокруг pivot ПО ЧАСОВОЙ (конвенция cocos/GD: rotation > 0 = по часовой)
-    CCPoint rotatePointAroundCW(CCPoint pt, CCPoint pivot, float rotDegrees) {
-        float a = -rotDegrees * kPi / 180.f;
-        float ca = std::cos(a);
-        float sa = std::sin(a);
-        float dx = pt.x - pivot.x;
-        float dy = pt.y - pivot.y;
-        return ccp(
-            pivot.x + (dx * ca - dy * sa),
-            pivot.y + (dx * sa + dy * ca)
-        );
-    }
-
-    // 4 точных угла хитбокса с учётом поворота (Rotate Trigger, 90/180/270, любые углы)
+    // Возвращает 4 точных угла хитбокса в локальном порядке [BL, BR, TR, TL],
+    // перенесённые в мировые координаты с учётом поворота и Rotate Trigger.
     void getObjectHitboxCorners(GameObject* obj, CCPoint out[4]) {
-        CCRect r = getTrueUnrotatedRect(obj);
+        float rotX = obj->getRotationX();
+        float rotY = obj->getRotationY();
+
+        // 1. Углы, кратные 90° (и не oriented): getObjectRect() в GD уже точен
+        if (!checkIsOriented(obj) && isExactRightAngle(rotX, rotY)) {
+            CCRect r = obj->getObjectRect();
+            CCPoint bl = ccp(r.getMinX(), r.getMinY());
+            CCPoint br = ccp(r.getMaxX(), r.getMinY());
+            CCPoint tr = ccp(r.getMaxX(), r.getMaxY());
+            CCPoint tl = ccp(r.getMinX(), r.getMaxY());
+
+            int steps = static_cast<int>(std::lround(normalizeAngle360(rotX) / 90.f)) & 3;
+            switch (steps) {
+                case 0: out[0] = bl; out[1] = br; out[2] = tr; out[3] = tl; break;
+                case 1: out[0] = tl; out[1] = bl; out[2] = br; out[3] = tr; break;
+                case 2: out[0] = tr; out[1] = tl; out[2] = bl; out[3] = br; break;
+                case 3: out[0] = br; out[1] = tr; out[2] = tl; out[3] = bl; break;
+            }
+            return;
+        }
+
+        // 2. Произвольный угол / Rotate Trigger / oriented: берём реальный OBB2D из GD
+        if constexpr (requires { obj->getOrientedBox(); }) {
+            if (auto* obb = obj->getOrientedBox()) {
+                CCPoint obbCorners[4];
+                if (extractOBBCorners(obb, obbCorners) && isValidQuad(obbCorners)) {
+                    for (int i = 0; i < 4; i++) out[i] = obbCorners[i];
+                    return;
+                }
+            }
+        }
+
+        // 3. Безопасный фоллбэк
+        CCRect r = getUnrotatedRectFallback(obj);
         out[0] = ccp(r.getMinX(), r.getMinY());
         out[1] = ccp(r.getMaxX(), r.getMinY());
         out[2] = ccp(r.getMaxX(), r.getMaxY());
         out[3] = ccp(r.getMinX(), r.getMaxY());
 
-        float rot = obj->getRotationX(); // равен getRotation() у обычных объектов
-        if (std::abs(rot) >= 0.05f) {
+        if (std::abs(rotX) >= 0.05f || std::abs(rotY) >= 0.05f) {
             CCPoint pivot = obj->getPosition();
             for (int i = 0; i < 4; i++) {
-                out[i] = rotatePointAroundCW(out[i], pivot, rot);
+                out[i] = rotatePointAroundCW(out[i], pivot, rotX, rotY);
             }
         }
     }
 
-    // Точные 3 вершины уклона (Slope): честный rect + flipX/flipY + поворот по часовой
+    // Точные 3 вершины уклона (Slope) с учётом flipX/flipY и любых поворотов
     void getSlopeTriangle(GameObject* obj, CCPoint out[3]) {
-        CCRect r = getTrueUnrotatedRect(obj);
+        CCPoint corners[4]; // локальные [BL, BR, TR, TL] в мировых координатах
+        getObjectHitboxCorners(obj, corners);
 
         bool fx = obj->isFlipX() ^ (obj->getScaleX() < 0.f);
         bool fy = obj->isFlipY() ^ (obj->getScaleY() < 0.f);
 
-        float minX = r.getMinX(), maxX = r.getMaxX();
-        float minY = r.getMinY(), maxY = r.getMaxY();
-
-        CCPoint bl = ccp(minX, minY);
-        CCPoint br = ccp(maxX, minY);
-        CCPoint tr = ccp(maxX, maxY);
-        CCPoint tl = ccp(minX, maxY);
+        CCPoint const& bl = corners[0];
+        CCPoint const& br = corners[1];
+        CCPoint const& tr = corners[2];
+        CCPoint const& tl = corners[3];
 
         // Базовый уклон: /| (низ плоский, стенка справа)
         if (!fx && !fy)      { out[0] = bl; out[1] = br; out[2] = tr; }
         else if (fx && !fy)  { out[0] = bl; out[1] = br; out[2] = tl; }
         else if (!fx && fy)  { out[0] = tl; out[1] = tr; out[2] = br; }
         else                 { out[0] = tl; out[1] = tr; out[2] = bl; }
-
-        float rot = obj->getRotationX();
-        if (std::abs(rot) >= 0.05f) {
-            CCPoint pivot = obj->getPosition();
-            for (int i = 0; i < 3; i++) {
-                out[i] = rotatePointAroundCW(out[i], pivot, rot);
-            }
-        }
     }
 
     // -----------------------------------------------------------------
@@ -432,13 +510,19 @@ namespace {
     ) {
         CCPoint pts[16];
         int n = 0;
-        for (int i = 0; i < baseCount && n + 4 <= 16; i++) {
-            float px = baseVerts[i].x;
-            float py = baseVerts[i].y;
-            pts[n++] = ccp(px - hw, py - hh);
-            pts[n++] = ccp(px + hw, py - hh);
-            pts[n++] = ccp(px + hw, py + hh);
-            pts[n++] = ccp(px - hw, py + hh);
+        if (hw <= 0.001f && hh <= 0.001f) {
+            for (int i = 0; i < baseCount && n < 16; i++) {
+                pts[n++] = baseVerts[i];
+            }
+        } else {
+            for (int i = 0; i < baseCount && n + 4 <= 16; i++) {
+                float px = baseVerts[i].x;
+                float py = baseVerts[i].y;
+                pts[n++] = ccp(px - hw, py - hh);
+                pts[n++] = ccp(px + hw, py - hh);
+                pts[n++] = ccp(px + hw, py + hh);
+                pts[n++] = ccp(px - hw, py + hh);
+            }
         }
 
         std::sort(pts, pts + n, [](CCPoint const& a, CCPoint const& b) {
@@ -752,7 +836,7 @@ namespace {
             float fillHW = std::max(0.f, hw - ow);
             float fillHH = std::max(0.f, hh - ow);
 
-            // 1. Треугольные уклоны (Slope) — честный треугольник + поворот
+            // 1. Треугольные уклоны (Slope) — точные 3 вершины с учётом flip и любого поворота
             if (kind == ObjKind::SlopeHazard || kind == ObjKind::SlopeSolid) {
                 CCPoint tri[3];
                 getSlopeTriangle(obj, tri);
@@ -781,9 +865,11 @@ namespace {
                 return;
             }
 
-            // 3. Неповёрнутый объект: getObjectRect точен как есть
-            float rot = obj->getRotationX();
-            if (std::abs(rot) < 0.05f) {
+            // 3. Осевой хитбокс (0°/90°/180°/270° без перекоса и !m_isOriented):
+            // getObjectRect() в GD уже содержит точный повёрнутый хитбокс
+            float rotX = obj->getRotationX();
+            float rotY = obj->getRotationY();
+            if (!checkIsOriented(obj) && isExactRightAngle(rotX, rotY)) {
                 CCRect rect = obj->getObjectRect();
                 if (doOut) {
                     pushQuad(
@@ -809,8 +895,8 @@ namespace {
                 return;
             }
 
-            // 4. Повёрнутый объект: истинный неповёрнутый хитбокс, затем ОДНО
-            // вращение по часовой вокруг реальной позиции объекта
+            // 4. Повёрнутый на произвольный угол / Rotate Trigger / oriented объект:
+            // берём реальный OBB2D хитбокса и строим сумму Минковского
             CCPoint corners[4];
             getObjectHitboxCorners(obj, corners);
 
@@ -1000,6 +1086,11 @@ namespace {
             float broadMinY = minY - kBroadPad;
             float broadMaxY = maxY + kBroadPad;
 
+            float maxInflate = std::max({
+                m_p1State.hazardHW, m_p1State.solidHW, m_p1State.interHW,
+                m_p2State.solidHW, 20.f
+            });
+
             if (m_gameLayer->m_objects && (fillA > 0 || (m_cfg.zoneOutline && outA > 0))) {
                 for (auto* obj : CCArrayExt<GameObject*>(m_gameLayer->m_objects)) {
                     if (!obj) continue;
@@ -1018,7 +1109,6 @@ namespace {
                     if (kind == ObjKind::None) continue;
 
                     auto r = obj->getObjectRect();
-                    float maxInflate = std::max({ m_p1State.hazardHW, m_p1State.interHW, 20.f });
                     CCRect expanded(
                         r.origin.x - maxInflate, r.origin.y - maxInflate,
                         r.size.width + maxInflate * 2.f, r.size.height + maxInflate * 2.f

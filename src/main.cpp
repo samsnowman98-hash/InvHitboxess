@@ -39,16 +39,19 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/LevelEditorLayer.hpp>
+#include <Geode/modify/PlayerObject.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 using namespace geode::prelude;
@@ -105,6 +108,19 @@ namespace {
         return mod->getSettingValue<T>(key);
     }
 
+    // Путь к директории сохранения: в свежих SDK getSaveDir() возвращает
+    // asp::fs::Path, в старых — std::filesystem::path/std::string.
+    // Шаблон обязателен: только в шаблоне if constexpr отбрасывает
+    // семантическую проверку несовместимой ветки.
+    template <typename T>
+    std::string saveDirJoin(T const& dir, char const* rel) {
+        if constexpr (requires { dir.string(); }) {
+            return dir.string() + rel;
+        } else {
+            return std::string(dir) + rel;
+        }
+    }
+
     enum ZoneLayer : int {
         LayerInteractive = 0,
         LayerOrb         = 1,
@@ -116,6 +132,8 @@ namespace {
     };
 
     struct ModConfig {
+        // Счётчик версии настроек: любое изменение настроек -> сброс кэша зон.
+        int version = 0;
         bool enabled = true;
         bool pauseButton = true;
         bool onlyPractice = false;
@@ -154,6 +172,7 @@ namespace {
 
         void reload() {
             auto* mod = Mod::get();
+            version++;
             enabled         = mod->getSettingValue<bool>("enabled");
             pauseButton     = mod->getSettingValue<bool>("pause-button");
             onlyPractice    = mod->getSettingValue<bool>("only-practice");
@@ -892,6 +911,39 @@ namespace {
         int m_deathLogObjID = 0;
         int m_deathLogKind = 0;
 
+        // -----------------------------------------------------------------
+        // Кэш статических зон (дорожная карта №1). Геометрия объекта
+        // пересчитывается только когда изменился его "отпечаток"
+        // (позиция/поворот/масштаб/флип/видимость/расширение игрока/настройки).
+        // В обычном кадре кэш лишь копируется в буферы вершин — на порядок
+        // дешевле hull+clip+emit для каждой видимой зоны каждый кадр.
+        // Повёрнутые ОПАСНОСТИ не кэшируются: их зона зависит от текущего
+        // OBB игрока (обновляется каждый кадр).
+        // -----------------------------------------------------------------
+        enum class HotShape : int { None = 0, Poly = 1, Disk = 2, Legacy = 3 };
+
+        struct ZoneCacheEntry {
+            std::vector<ColorVert> fill;
+            std::vector<ColorVert> outline;
+            HotShape shape = HotShape::None;
+            CCPoint poly[64];
+            int nPoly = 0;
+            CCPoint center;
+            float radius = 0.f;
+            float legHW = 0.f, legHH = 0.f;
+            // отпечаток входов
+            float x = 0.f, y = 0.f, rotX = 0.f, rotY = 0.f, sx = 0.f, sy = 0.f;
+            bool fx = false, fy = false, disabled = false, fixRadius = false;
+            float exHW = 0.f, exHH = 0.f;
+            int kind = -1, layer = -1;
+            uint32_t cfgVer = 0;
+            uint32_t lastFrame = 0;
+        };
+
+        std::unordered_map<uint64_t, ZoneCacheEntry> m_zoneCache;
+        ZoneCacheEntry m_scratch;
+        uint32_t m_frameNo = 0;
+
         static IHOverlayNode* create(GJBaseGameLayer* layer) {
             auto* ret = new IHOverlayNode();
             if (ret && ret->initWithLayer(layer)) {
@@ -1075,43 +1127,6 @@ namespace {
             }
         }
 
-        // Запоминаем зону, в которой прямо сейчас находится точка игрока.
-        // Для точных зон это случается только в момент смерти; белая
-        // пульсация такой зоны = визуальный сигнал "здесь умрёшь", а
-        // пульсация при ЖИВОМ игроке = индикатор расхождения с GD.
-        template <int kMaxPoly>
-        void captureHot(
-            ZoneLayer layer, ObjKind kind, GameObject* obj,
-            CCPoint const (&poly)[kMaxPoly], int n,
-            CCPoint dot, bool dead
-        ) {
-            if (!m_cfg.hotZoneHighlight || n < 3) return;
-            if (kind != ObjKind::Hazard && kind != ObjKind::Solid &&
-                kind != ObjKind::SlopeHazard && kind != ObjKind::SlopeSolid) {
-                return;
-            }
-            if (!pointInConvexPolygon(dot, poly, n)) return;
-            noteDeathLog(layer, kind, obj, minEdgeDistance(dot, poly, n));
-            (void)dead;
-            for (int i = 1; i + 1 < n; i++) {
-                pushTriangle(m_hotVerts, poly[0], poly[i], poly[i + 1],
-                             ccColor4B{ 255, 255, 255, 255 });
-            }
-        }
-
-        void captureHotDisk(
-            ZoneLayer layer, ObjKind kind, GameObject* obj,
-            CCPoint center, float radius,
-            CCPoint dot, bool dead
-        ) {
-            if (!m_cfg.hotZoneHighlight || radius <= 0.01f) return;
-            float d = ccpDistance(dot, center);
-            if (d > radius) return;
-            noteDeathLog(layer, kind, obj, radius - d);
-            (void)dead;
-            emitFilledCircle(m_hotVerts, center, radius, ccColor4B{ 255, 255, 255, 255 });
-        }
-
         void finishDeathLog(CCPoint const& dot, bool dead) {
             if (!m_deathLogArmed) return;
             (void)dot;
@@ -1119,7 +1134,9 @@ namespace {
                 m_deathLogArmed = false;
                 return;
             }
-            std::string path = Mod::get()->getSaveDir() + "/death_log.csv";
+            // ИСПРАВЛЕНО (CI): см. saveDirJoin — совместимость с Path и
+            // std::string одновременно.
+            std::string path = saveDirJoin(Mod::get()->getSaveDir(), "/death_log.csv");
             FILE* f = fopen(path.c_str(), "a");
             if (f) {
                 if (ftell(f) == 0) {
@@ -1146,20 +1163,24 @@ namespace {
         // Точка игрока (центр) оказывается ровно на краю зоны в момент
         // смерти и НИКОГДА не попадает внутрь живым игроком.
         // -----------------------------------------------------------------
-        void appendObjectZone(
+        // Чистое построение зоны в кэш-запись: без подсветки и "тепла" —
+        // они зависят от позиции точки игрока и применяются при копировании.
+        void computeObjectZone(
             GameObject* obj,
             ObjKind kind,
             ZoneLayer layer,
             PlayerMorphState const& st,
             PlayerObject* player,
             bool fixRadius,
-            CCPoint dot,
-            bool dotDead,
             ccColor4B fillCol,
-            ccColor4B outCol
+            ccColor4B outCol,
+            ZoneCacheEntry& e
         ) {
-            auto& fillBuf = m_fillVerts[layer];
-            auto& outBuf  = m_outlineVerts[layer];
+            auto& fillBuf = e.fill;
+            auto& outBuf  = e.outline;
+            (void)layer;
+            e.x = obj->getPositionX();
+            e.y = obj->getPositionY();
             bool doOut = m_cfg.zoneOutline && m_cfg.outlineOpacity > 0 && m_cfg.outlineWidth > 0.01f;
 
             bool isSlope = (kind == ObjKind::SlopeHazard || kind == ObjKind::SlopeSolid);
@@ -1182,16 +1203,6 @@ namespace {
             // чтобы заливка не вырождалась при маленьких зонах (волна/мини).
             float ow = doOut ? std::min(m_cfg.outlineWidth, std::min(exHW, exHH) * 0.45f) : 0.f;
 
-            // "Тепло" близости (настройка proximity-heat): чем дальше зона
-            // от точки игрока, тем прозрачнее заливка — взгляд цепляется
-            // за релевантное. Позиция объекта как центр зоны — достаточное
-            // приближение (расширение зоны < 30 единиц).
-            if (m_cfg.proximityHeat) {
-                float d = ccpDistance(dot, obj->getRealPosition());
-                float heat = std::clamp(1.f - d / 900.f, 0.45f, 1.f);
-                fillCol.a = static_cast<GLubyte>(fillCol.a * heat);
-            }
-
             // 1. Слоупы: треугольник (диагональ полупрямоугольника, угол =
             //    atan(h/w) как в GD) плюс бокс игрока. Катание по слоупу
             //    коллидирует внешним боксом, и центр игрока едет ровно по
@@ -1210,7 +1221,7 @@ namespace {
                 } else {
                     emitBoxMinkowski(fillBuf, tri, 3, exHW, exHH, fillCol, hull, &nHull);
                 }
-                captureHot(layer, kind, obj, hull, nHull, dot, dotDead);
+                captureHotRecordPoly(e, hull, nHull);
                 return;
             }
 
@@ -1231,7 +1242,9 @@ namespace {
                     } else {
                         emitFilledCircle(fillBuf, center, zoneR, fillCol);
                     }
-                    captureHotDisk(layer, kind, obj, center, zoneR, dot, dotDead);
+                    e.shape = HotShape::Disk;
+                    e.center = center;
+                    e.radius = zoneR;
                     return;
                 }
                 // Legacy-режим (Fix Radius Collision выключен):
@@ -1239,18 +1252,11 @@ namespace {
                 // или угол rect игрока в радиусе R от центра объекта.
                 // Точная зона = rect(C) плюс 4 диска по углам бокса игрока.
                 float fillR = std::max(0.f, R - ow);
-                bool hotLegacy = m_cfg.hotZoneHighlight &&
-                    ((dot.x >= center.x - exHW && dot.x <= center.x + exHW &&
-                      dot.y >= center.y - exHH && dot.y <= center.y + exHH) ||
-                     ccpDistance(dot, ccp(center.x + exHW, center.y + exHH)) <= R ||
-                     ccpDistance(dot, ccp(center.x - exHW, center.y + exHH)) <= R ||
-                     ccpDistance(dot, ccp(center.x + exHW, center.y - exHH)) <= R ||
-                     ccpDistance(dot, ccp(center.x - exHW, center.y - exHH)) <= R);
-                if (hotLegacy) {
-                    noteDeathLog(layer, kind, obj,
-                        std::min(R - ccpDistance(dot, ccp(center.x + exHW, center.y + exHH)),
-                                 R - ccpDistance(dot, ccp(center.x - exHW, center.y - exHH))));
-                }
+                e.shape = HotShape::Legacy;
+                e.center = center;
+                e.radius = R;
+                e.legHW = exHW;
+                e.legHH = exHH;
                 if (doOut) {
                     for (int sx = -1; sx <= 1; sx += 2) {
                         for (int sy = -1; sy <= 1; sy += 2) {
@@ -1277,18 +1283,6 @@ namespace {
                     pushQuad(fillBuf,
                         center.x - exHW, center.y - exHH,
                         center.x + exHW, center.y + exHH, fillCol);
-                }
-                if (hotLegacy) {
-                    for (int sx = -1; sx <= 1; sx += 2) {
-                        for (int sy = -1; sy <= 1; sy += 2) {
-                            emitFilledCircle(m_hotVerts, ccp(center.x + sx * exHW, center.y + sy * exHH), R,
-                                             ccColor4B{ 255, 255, 255, 255 });
-                        }
-                    }
-                    pushQuad(m_hotVerts,
-                        center.x - exHW, center.y - exHH,
-                        center.x + exHW, center.y + exHH,
-                        ccColor4B{ 255, 255, 255, 255 });
                 }
                 return;
             }
@@ -1356,7 +1350,7 @@ namespace {
                                 for (int i = 0; i < nZone; i++) fillPoly[i] = zone[i];
                             }
                             pushConvexFan(fillBuf, fillPoly, nZone, fillCol);
-                            captureHot(layer, kind, obj, zone, nZone, dot, dotDead);
+                            captureHotRecordPoly(e, zone, nZone);
                         }
                     }
                     return;
@@ -1375,7 +1369,7 @@ namespace {
                 } else {
                     emitBoxMinkowski(fillBuf, obbCorners, 4, exHW, exHH, fillCol, solidHull, &nSolidHull);
                 }
-                captureHot(layer, kind, obj, solidHull, nSolidHull, dot, dotDead);
+                captureHotRecordPoly(e, solidHull, nSolidHull);
                 return;
             }
 
@@ -1422,7 +1416,198 @@ namespace {
                     fillCol
                 );
             }
-            captureHot(layer, kind, obj, zoneQuad, 4, dot, dotDead);
+            captureHotRecordPoly(e, zoneQuad, 4);
+        }
+
+        // Сохранение контура зоны в кэш-запись (для подсветки и лога смертей).
+        void captureHotRecordPoly(ZoneCacheEntry& e, CCPoint const* poly, int n) {
+            if (n < 3) return;
+            for (int i = 0; i < n && i < 64; i++) e.poly[i] = poly[i];
+            e.nPoly = std::min(n, 64);
+            e.shape = HotShape::Poly;
+        }
+
+        static uint64_t cacheKey(GameObject* obj, ZoneLayer layer) {
+            // Указатели выровнены по 8 байт — младшие 3 бита свободны.
+            return (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(obj)) << 3) |
+                   static_cast<uint64_t>(layer);
+        }
+
+        static bool sameFp(float a, float b) {
+            return std::abs(a - b) < 0.0001f;
+        }
+
+        static void resetEntry(ZoneCacheEntry& e) {
+            e.fill.clear();
+            e.outline.clear();
+            e.shape = HotShape::None;
+            e.nPoly = 0;
+            e.center = ccp(0.f, 0.f);
+            e.radius = 0.f;
+            e.legHW = 0.f;
+            e.legHH = 0.f;
+        }
+
+        // Кэш-обёртка: сравниваем отпечаток, при попадании копируем готовую
+        // геометрию, при промахе пересчитываем. Проверка "точка внутри зоны"
+        // и "тепло" выполняются по кэш-записи каждый кадр (они дешёвые).
+        void emitCached(
+            GameObject* obj,
+            ObjKind kind,
+            ZoneLayer layer,
+            PlayerMorphState const& st,
+            PlayerObject* player,
+            bool fixRadius,
+            CCPoint dot,
+            bool dotDead,
+            ccColor4B fillCol,
+            ccColor4B outCol
+        ) {
+            float exHW = st.hazardHW;
+            float exHH = st.hazardHH;
+            (void)dotDead;
+            if (kind == ObjKind::Solid) {
+                exHW = st.solidHW;
+                exHH = st.solidHH;
+            } else if (kind == ObjKind::Orb || kind == ObjKind::Interactive ||
+                       kind == ObjKind::EditorTriggerBox) {
+                exHW = st.interHW;
+                exHH = st.interHH;
+            }
+
+            // Повёрнутые опасности: зона зависит от текущего OBB игрока —
+            // кэш не применим, считаем напрямую.
+            bool bypass = (kind == ObjKind::Hazard && checkShouldUseOuterOb(obj));
+
+            if (!bypass) {
+                auto& e = m_zoneCache[cacheKey(obj, layer)];
+                bool hit =
+                    e.kind == static_cast<int>(kind) && e.layer == static_cast<int>(layer) &&
+                    sameFp(e.x, obj->getPositionX()) && sameFp(e.y, obj->getPositionY()) &&
+                    sameFp(e.rotX, obj->getRotationX()) && sameFp(e.rotY, obj->getRotationY()) &&
+                    sameFp(e.sx, obj->getScaleX()) && sameFp(e.sy, obj->getScaleY()) &&
+                    e.fx == obj->isFlipX() && e.fy == obj->isFlipY() &&
+                    e.disabled == obj->m_isGroupDisabled && e.fixRadius == fixRadius &&
+                    e.cfgVer == static_cast<uint32_t>(m_cfg.version) &&
+                    std::abs(e.exHW - exHW) < 0.01f && std::abs(e.exHH - exHH) < 0.01f;
+                if (!hit) {
+                    resetEntry(e);
+                    e.rotX = obj->getRotationX();
+                    e.rotY = obj->getRotationY();
+                    e.sx = obj->getScaleX();
+                    e.sy = obj->getScaleY();
+                    e.fx = obj->isFlipX();
+                    e.fy = obj->isFlipY();
+                    e.disabled = obj->m_isGroupDisabled;
+                    e.fixRadius = fixRadius;
+                    e.exHW = exHW;
+                    e.exHH = exHH;
+                    e.kind = static_cast<int>(kind);
+                    e.layer = static_cast<int>(layer);
+                    e.cfgVer = static_cast<uint32_t>(m_cfg.version);
+                    computeObjectZone(obj, kind, layer, st, player, fixRadius, fillCol, outCol, e);
+                }
+                e.lastFrame = m_frameNo;
+                copyCachedZone(e, obj, kind, layer, dot);
+                return;
+            }
+
+            resetEntry(m_scratch);
+            m_scratch.lastFrame = m_frameNo;
+            computeObjectZone(obj, kind, layer, st, player, fixRadius, fillCol, outCol, m_scratch);
+            copyCachedZone(m_scratch, obj, kind, layer, dot);
+        }
+
+        // Копирование кэш-записи в буферы кадра + "тепло" + подсветка.
+        void copyCachedZone(
+            ZoneCacheEntry const& e,
+            GameObject* obj,
+            ObjKind kind,
+            ZoneLayer layer,
+            CCPoint dot
+        ) {
+            auto& fillBuf = m_fillVerts[layer];
+            auto& outBuf  = m_outlineVerts[layer];
+
+            // "Тепло" близости (proximity-heat): чем дальше зона от точки
+            // игрока, тем прозрачнее заливка.
+            float heat = 1.f;
+            if (m_cfg.proximityHeat) {
+                float d = ccpDistance(dot, ccp(e.x, e.y));
+                heat = std::clamp(1.f - d / 900.f, 0.45f, 1.f);
+            }
+            if (heat < 0.999f) {
+                for (auto const& v : e.fill) {
+                    fillBuf.push_back({ v.x, v.y, v.r, v.g, v.b,
+                        static_cast<GLubyte>(v.a * heat) });
+                }
+            } else {
+                fillBuf.insert(fillBuf.end(), e.fill.begin(), e.fill.end());
+            }
+            outBuf.insert(outBuf.end(), e.outline.begin(), e.outline.end());
+
+            // Подсветка "горячей" зоны по сохранённой форме.
+            if (!m_cfg.hotZoneHighlight) return;
+            switch (e.shape) {
+                case HotShape::None:
+                    break;
+                case HotShape::Poly: {
+                    if (e.nPoly < 3 || !pointInConvexPolygon(dot, e.poly, e.nPoly)) break;
+                    noteDeathLog(layer, kind, obj, minEdgeDistance(dot, e.poly, e.nPoly));
+                    for (int i = 1; i + 1 < e.nPoly; i++) {
+                        pushTriangle(m_hotVerts, e.poly[0], e.poly[i], e.poly[i + 1],
+                                     ccColor4B{ 255, 255, 255, 255 });
+                    }
+                    break;
+                }
+                case HotShape::Disk: {
+                    float d = ccpDistance(dot, e.center);
+                    if (d > e.radius) break;
+                    noteDeathLog(layer, kind, obj, e.radius - d);
+                    emitFilledCircle(m_hotVerts, e.center, e.radius,
+                                     ccColor4B{ 255, 255, 255, 255 });
+                    break;
+                }
+                case HotShape::Legacy: {
+                    bool in = (dot.x >= e.center.x - e.legHW && dot.x <= e.center.x + e.legHW &&
+                               dot.y >= e.center.y - e.legHH && dot.y <= e.center.y + e.legHH);
+                    float best = 1e9f;
+                    for (int sx = -1; sx <= 1; sx += 2) {
+                        for (int sy = -1; sy <= 1; sy += 2) {
+                            float dd = ccpDistance(dot, ccp(e.center.x + sx * e.legHW,
+                                                            e.center.y + sy * e.legHH));
+                            if (dd <= e.radius) in = true;
+                            best = std::min(best, e.radius - dd);
+                        }
+                    }
+                    if (!in) break;
+                    noteDeathLog(layer, kind, obj, std::max(0.f, best));
+                    for (int sx = -1; sx <= 1; sx += 2) {
+                        for (int sy = -1; sy <= 1; sy += 2) {
+                            emitFilledCircle(m_hotVerts,
+                                ccp(e.center.x + sx * e.legHW, e.center.y + sy * e.legHH),
+                                e.radius, ccColor4B{ 255, 255, 255, 255 });
+                        }
+                    }
+                    pushQuad(m_hotVerts,
+                        e.center.x - e.legHW, e.center.y - e.legHH,
+                        e.center.x + e.legHW, e.center.y + e.legHH,
+                        ccColor4B{ 255, 255, 255, 255 });
+                    break;
+                }
+            }
+        }
+
+        // Сборка мусора кэша: записи, не попадавшие в кадр последние ~17 сек.
+        void gcCache() {
+            uint32_t const now = m_frameNo;
+            for (auto it = m_zoneCache.begin(); it != m_zoneCache.end();) {
+                if (now - it->second.lastFrame > 1024) {
+                    it = m_zoneCache.erase(it);
+                } else {
+                    ++it;
+                }
+            }
         }
 
         void emitTrailRibbon(
@@ -1639,6 +1824,10 @@ namespace {
 
             bool fixRadius = checkFixRadiusCollision(m_gameLayer);
 
+            // Кэш статических зон: счётчик кадра + периодическая сборка.
+            m_frameNo++;
+            if ((m_frameNo & 511) == 0) gcCache();
+
             // Точки игроков (центры их внешних rect) и признаки смерти.
             CCPoint dot1 = getPlayerDot(m_gameLayer->m_player1);
             CCPoint dot2 = hasDual ? getPlayerDot(m_gameLayer->m_player2) : dot1;
@@ -1682,13 +1871,13 @@ namespace {
                     switch (kind) {
                         case ObjKind::Hazard:
                         case ObjKind::SlopeHazard:
-                            appendObjectZone(
+                            emitCached(
                                 obj, kind, LayerHazardP1,
                                 m_p1State, m_gameLayer->m_player1, fixRadius,
                                 dot1, dead1, hazFill1, hazOut1
                             );
                             if (asymHazard) {
-                                appendObjectZone(
+                                emitCached(
                                     obj, kind, LayerHazardP2,
                                     m_p2State, m_gameLayer->m_player2, fixRadius,
                                     dot2, dead2, hazFill2, hazOut2
@@ -1698,13 +1887,13 @@ namespace {
 
                         case ObjKind::Solid:
                         case ObjKind::SlopeSolid:
-                            appendObjectZone(
+                            emitCached(
                                 obj, kind, LayerSolidP1,
                                 m_p1State, m_gameLayer->m_player1, fixRadius,
                                 dot1, dead1, solFill1, solOut1
                             );
                             if (asymSolid) {
-                                appendObjectZone(
+                                emitCached(
                                     obj, kind, LayerSolidP2,
                                     m_p2State, m_gameLayer->m_player2, fixRadius,
                                     dot2, dead2, solFill2, solOut2
@@ -1713,7 +1902,7 @@ namespace {
                             break;
 
                         case ObjKind::Orb:
-                            appendObjectZone(
+                            emitCached(
                                 obj, kind, LayerOrb,
                                 mergedInter, m_gameLayer->m_player1, fixRadius,
                                 dot1, dead1, orbFill, orbOut
@@ -1721,7 +1910,7 @@ namespace {
                             break;
 
                         case ObjKind::Interactive:
-                            appendObjectZone(
+                            emitCached(
                                 obj, kind, LayerInteractive,
                                 mergedInter, m_gameLayer->m_player1, fixRadius,
                                 dot1, dead1, intFill, intOut
@@ -1729,7 +1918,7 @@ namespace {
                             break;
 
                         case ObjKind::EditorTriggerBox:
-                            appendObjectZone(
+                            emitCached(
                                 obj, kind, LayerInteractive,
                                 mergedInter, m_gameLayer->m_player1, fixRadius,
                                 dot1, dead1, intFill, intOut
@@ -1964,10 +2153,14 @@ class $modify(IHPauseLayer, PauseLayer) {
         PauseLayer::customSetup();
         if (!Mod::get()->getSettingValue<bool>("pause-button")) return;
 
-        CCNode* menu = this->getChildByID("left-button-menu");
-        if (!menu) menu = this->getChildByID("right-button-menu");
-        if (!menu) return;
-
+        // ИСПРАВЛЕНО (телефоны): своя кнопка в собственном меню —
+        // фиксированная позиция, высокий z-order, ноль вмешательства в
+        // layout GD. Прежний вариант (добавление в left/right-button-menu
+        // + updateLayout()) на телефонах работал нестабильно: AnchorLayout
+        // перекладывал ЧУЖОЕ меню вместе с нашей кнопкой (вплоть до
+        // недоступных мест и перекрытия другими элементами), а на паузе
+        // touches могли съедаться слоями GD. CCMenu на весь экран с
+        // высоким z-order решает всё это сразу на всех платформах.
         bool en = Mod::get()->getSettingValue<bool>("enabled");
         auto* spr = ButtonSprite::create(
             "IH", "bigFont.fnt",
@@ -1975,13 +2168,23 @@ class $modify(IHPauseLayer, PauseLayer) {
             0.8f
         );
         if (!spr) return;
-        spr->setScale(0.65f);
+        spr->setScale(0.7f);
+
+        auto* menu = CCMenu::create();
+        if (!menu) return;
+        menu->setPosition({ 0.f, 0.f });
+        menu->setID("ih-toggle-menu"_spr);
+        menu->setZOrder(1000);
+        this->addChild(menu, 1000);
 
         auto* btn = CCMenuItemSpriteExtra::create(
             spr, this, menu_selector(IHPauseLayer::onToggleIH)
         );
+        if (!btn) return;
         btn->setID("toggle-inversive-hitbox"_spr);
+        // Свободный угол меню паузы (низ-лево): не пересекается ни с одним
+        // элементом GD ни на телефоне, ни на ПК.
+        btn->setPosition({ 34.f, 34.f });
         menu->addChild(btn);
-        menu->updateLayout();
     }
 };

@@ -299,20 +299,21 @@ namespace {
         return mod->getSettingValue<ccColor3B>(key);
     }
 
+    inline void bumpSettingsGeneration() {
+        g_settingsGeneration.fetch_add(1, std::memory_order_relaxed);
+    }
+
     template <typename SettingT = SettingV3>
     void installSettingListener() {
-        auto bump = []() {
-            g_settingsGeneration.fetch_add(1, std::memory_order_relaxed);
-        };
         if constexpr (requires {
-            listenForAllSettingChanges([bump](std::string_view, std::shared_ptr<SettingT>) { bump(); });
+            listenForAllSettingChanges([](std::string_view, std::shared_ptr<SettingT>) { bumpSettingsGeneration(); });
         }) {
-            listenForAllSettingChanges([bump](std::string_view, std::shared_ptr<SettingT>) { bump(); });
+            listenForAllSettingChanges([](std::string_view, std::shared_ptr<SettingT>) { bumpSettingsGeneration(); });
             g_hasSettingListener = true;
         } else if constexpr (requires {
-            listenForAllSettingChanges([bump](std::shared_ptr<SettingT>) { bump(); });
+            listenForAllSettingChanges([](std::shared_ptr<SettingT>) { bumpSettingsGeneration(); });
         }) {
-            listenForAllSettingChanges([bump](std::shared_ptr<SettingT>) { bump(); });
+            listenForAllSettingChanges([](std::shared_ptr<SettingT>) { bumpSettingsGeneration(); });
             g_hasSettingListener = true;
         }
     }
@@ -1647,7 +1648,12 @@ namespace {
                 return;
             }
             std::string path = saveDirJoin(Mod::get()->getSaveDir(), "/death_log.csv");
-            FILE* f = std::fopen(path.c_str(), "a");
+            FILE* f = nullptr;
+#if defined(_WIN32) || defined(_MSC_VER)
+            if (fopen_s(&f, path.c_str(), "a") != 0) f = nullptr;
+#else
+            f = std::fopen(path.c_str(), "a");
+#endif
             if (f) {
                 if (std::ftell(f) == 0) {
                     std::fprintf(f, "time,player,objectID,zoneKind,distToEdge,inside\n");

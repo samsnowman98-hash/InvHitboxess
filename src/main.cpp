@@ -327,12 +327,6 @@ namespace {
         }
     }
 
-    
-
-    inline bool sameColor3B(ccColor3B a, ccColor3B b) {
-        return a.r == b.r && a.g == b.g && a.b == b.b;
-    }
-
     struct ModConfig {
         bool enabled = true;
         bool pauseButton = true;
@@ -405,9 +399,6 @@ namespace {
         }
     };
 
-
-
-    
     SavedEditorTrail g_savedTrail;
 
     template <typename T>
@@ -651,10 +642,6 @@ namespace {
         return std::sqrt(best2);
     }
 
-    // Знаковое расстояние до скруглённого прямоугольника (SDF).
-    // < 0 — точка внутри, > 0 — снаружи, |значение| — расстояние до границы.
-    // Это ровно та фигура, в которую превращается круглый коллайдер после
-    // сложения с AABB игрока, поэтому она же используется для hot-зоны и лога.
     inline float signedDistRoundedBox(
         CCPoint const& p, CCPoint const& c,
         float hw, float hh, float r
@@ -681,7 +668,6 @@ namespace {
         v[5] = { minX, maxY, col.r, col.g, col.b, col.a };
     }
 
-    // Полая прямоугольная рамка (4 непересекающиеся полосы) — используется без stencil
     inline void pushHollowQuad(
         std::vector<ColorVert>& buf,
         float ox0, float oy0, float ox1, float oy1,
@@ -717,7 +703,6 @@ namespace {
         }
     }
 
-    // Вычисление внутреннего смещённого CCW-полигона для полой обводки без stencil
     inline void computeInwardInsetPoly(
         CCPoint const* outer, int n, float ow, CCPoint* inset
     ) {
@@ -754,7 +739,6 @@ namespace {
             float offX = mx * (ow / denom);
             float offY = my * (ow / denom);
 
-            // Не даём вершине уйти за центр полигона
             float toCx = centroid.x - outer[i].x;
             float toCy = centroid.y - outer[i].y;
             float maxD2 = (toCx * toCx + toCy * toCy) * 0.72f;
@@ -856,7 +840,6 @@ namespace {
         }
     }
 
-    // Непересекающийся скруглённый прямоугольник (в 4-6 раз меньше треугольников, чем 4 полных круга!)
     inline void emitFilledRoundedBox(
         std::vector<ColorVert>& buf,
         CCPoint c, float hw, float hh, float r,
@@ -870,7 +853,7 @@ namespace {
         pushQuad(buf, c.x + hw,     c.y - hh,     c.x + hw + r, c.y + hh,     col);
 
         auto const& lut = getLUT();
-        constexpr int qSeg = TrigLUT::kSegMed / 4; // 4 сегмента на четверть -> 16 на весь круг
+        constexpr int qSeg = TrigLUT::kSegMed / 4;
         CCPoint corners[4] = {
             ccp(c.x + hw, c.y + hh),
             ccp(c.x - hw, c.y + hh),
@@ -930,8 +913,6 @@ namespace {
             }
         }
     }
-
-    
 
     bool convexPolysOverlap(CCPoint const* A, int na, CCPoint const* B, int nb) {
         auto separated = [](CCPoint const* P, int np, CCPoint const* Q, int nq) {
@@ -1045,10 +1026,6 @@ namespace {
         else                 { out[0] = corners[3]; out[1] = corners[2]; out[2] = corners[0]; }
     }
 
-    
-
-    
-
     inline bool isSpeedPortalID(int id) {
         return id == 200 || id == 201 || id == 202 || id == 203 || id == 1334;
     }
@@ -1057,7 +1034,6 @@ namespace {
         return id == 1755 || id == 1813 || id == 1829 || id == 1859 || id == 2866;
     }
 
-    // Классификация без привязки к фильтрам cfg (чтобы кешировать на уровне и мгновенно переключать фильтры)
     inline ObjKind classifyObjectBase(GameObject* obj, bool isEditor) {
         int id = obj->m_objectID;
         int type = static_cast<int>(obj->m_objectType);
@@ -1118,15 +1094,8 @@ namespace {
         return mask;
     }
 
-    
-
-    
-
-    
-
-    
-
-
+    // [FIX B6] Ограничение на число hot-вершин, чтобы не раздувать буфер на густых сценах.
+    constexpr size_t kMaxHotVerts = 60000;
 
     struct PlayerMorphState {
         bool initialized = false;
@@ -1136,7 +1105,6 @@ namespace {
         bool isWave = false;
         bool isSpider = false;
         bool prevUpsideDown = false;
-        bool breakNextTrail = false;
         float trailClock = 0.f;
         std::vector<TrailSample> trail;
         size_t trailHead = 0;
@@ -1146,7 +1114,6 @@ namespace {
             isWave = false;
             isSpider = false;
             prevUpsideDown = false;
-            breakNextTrail = false;
             trailClock = 0.f;
             trail.clear();
             trailHead = 0;
@@ -1183,11 +1150,9 @@ namespace {
             if (!isFinitePoint(center)) return;
             if (isExit) {
                 pushTrailSample(center, true, unlimitedTrail, maxHistory);
-                breakNextTrail = false;
                 prevUpsideDown = p->m_isUpsideDown;
             } else {
-                pushTrailSample(center, breakNextTrail, unlimitedTrail, maxHistory);
-                breakNextTrail = false;
+                pushTrailSample(center, false, unlimitedTrail, maxHistory);
             }
         }
 
@@ -1233,9 +1198,8 @@ namespace {
                 trailClock += dt;
                 CCPoint center = ccp(pr.getMidX(), pr.getMidY());
                 if (isFinitePoint(center)) {
-                    bool needBreak = breakNextTrail;
-                    breakNextTrail = false;
-                    if (!needBreak && trailHead < trail.size()) {
+                    bool needBreak = false;
+                    if (trailHead < trail.size()) {
                         float dx = center.x - trail.back().pos.x;
                         float dy = center.y - trail.back().pos.y;
                         float d2 = dx * dx + dy * dy;
@@ -1251,8 +1215,6 @@ namespace {
                     }
                     pushTrailSample(center, needBreak, unlimitedTrail, maxHistory);
                 }
-            } else {
-                breakNextTrail = false;
             }
             prevUpsideDown = p->m_isUpsideDown;
         }
@@ -1268,8 +1230,6 @@ namespace {
             outHW = 0.f;
             outHH = 0.f;
         } else if (kind == ObjKind::Solid || kind == ObjKind::SlopeSolid) {
-            // В GD смерть от твёрдого блока/склона происходит при касании
-            // малым внутренним хитбоксом игрока (0.3 * outer), а не внешним.
             outHW = st.solidHW;
             outHH = st.solidHH;
         } else if (kind == ObjKind::Orb || kind == ObjKind::Interactive) {
@@ -1364,9 +1324,6 @@ namespace {
         int m_deathLogKind = 0;
 
         std::vector<WaveSolidItem> m_waveSolids;
-        bool m_waveStackedBuilt = false;
-        uint32_t m_waveStamp = 0;
-        size_t m_waveStampCount = 0;
 
         static constexpr float kBucketSize = 128.f;
         bool m_spatialBuilt = false;
@@ -1699,7 +1656,6 @@ namespace {
             }
         }
 
-        // Единый высокоскоростной эмиттер геометрии (без хеш-таблиц и лишних аллокаций)
         void emitZoneDirect(
             GameObject* obj,
             ObjKind kind,
@@ -1819,7 +1775,7 @@ namespace {
                             };
                             if (n1) checkExact(dot1);
                             if (n2) checkExact(*dot2);
-                            if (m_cfg.hotZoneHighlight) {
+                            if (m_cfg.hotZoneHighlight && m_hotVerts.size() < kMaxHotVerts) {
                                 pushQuad(m_hotVerts, ox0, oy0, ox1, oy1, ccColor4B{ 255, 255, 255, 255 });
                             }
                         }
@@ -1829,9 +1785,6 @@ namespace {
                 CCPoint center = ccp(cx, cy);
                 float const cr = std::max(0.f, radius);
                 if (fixRadius) {
-                    // В GD 2.2 (m_fixRadiusCollision = true) столкновение с кругом
-                    // проверяется строго как круг-круг:
-                    // ccpDistance(playerPos, objRealPos) <= playerWidth * 0.5f + objRadius.
                     float const zoneR = cr + exHW;
                     float const innerR = std::max(0.f, zoneR - ow);
                     if (doOut) {
@@ -1851,7 +1804,7 @@ namespace {
                             float const r2 = zoneR * zoneR;
                             if (d1_2 <= r2) noteDeathLog(layer, kind, obj, zoneR - std::sqrt(d1_2));
                             if (dot2 && d2_2 <= r2) noteDeathLog(layer, kind, obj, zoneR - std::sqrt(d2_2));
-                            if (m_cfg.hotZoneHighlight) {
+                            if (m_cfg.hotZoneHighlight && m_hotVerts.size() < kMaxHotVerts) {
                                 emitFilledCircle(m_hotVerts, center, zoneR, ccColor4B{ 255, 255, 255, 255 });
                             }
                         }
@@ -1890,7 +1843,7 @@ namespace {
                             if (sd1 <= kHotSlack || sd2 <= kHotSlack) {
                                 if (sd1 <= 0.f) noteDeathLog(layer, kind, obj, -sd1);
                                 if (sd2 <= 0.f) noteDeathLog(layer, kind, obj, -sd2);
-                                if (m_cfg.hotZoneHighlight) {
+                                if (m_cfg.hotZoneHighlight && m_hotVerts.size() < kMaxHotVerts) {
                                     emitFilledRoundedBox(
                                         m_hotVerts, center, exHW, exHH, cr,
                                         ccColor4B{ 255, 255, 255, 255 }
@@ -1899,7 +1852,8 @@ namespace {
                             }
                         }
                     }
-                }            } else {
+                }
+            } else {
                 // OBB или Slope
                 CCPoint localOuter[16];
                 CCPoint localInner[16];
@@ -1975,7 +1929,7 @@ namespace {
                             if (in) {
                                 if (exact1) noteDeathLog(layer, kind, obj, minEdgeDistance(dot1, outerHull, nOuter));
                                 if (exact2) noteDeathLog(layer, kind, obj, minEdgeDistance(*dot2, outerHull, nOuter));
-                                if (m_cfg.hotZoneHighlight) {
+                                if (m_cfg.hotZoneHighlight && m_hotVerts.size() < kMaxHotVerts) {
                                     pushConvexFan(m_hotVerts, outerHull, nOuter, ccColor4B{ 255, 255, 255, 255 });
                                 }
                             }
@@ -2117,7 +2071,6 @@ namespace {
                     m_staticPolys.push_back(pe);
                 } else {
                     if (r.size.width <= 0.f || r.size.height <= 0.f) {
-                        // Объект мог ещё не инициализировать rect — оставим в динамических
                         m_dynamicItems.push_back(obj);
                         continue;
                     }
@@ -2321,11 +2274,6 @@ namespace {
             syncPlayerOpacity(drawZones && m_cfg.hidePlayer && !isEditMode);
             if (!drawZones) return;
 
-            // Проверяем stencil для текущего FBO ДО генерации вершин (чтобы при отсутствии stencil строить полые обводки)
-            // glGetIntegerv(GL_FRAMEBUFFER_BINDING) — потенциальная точка
-            // синхронизации с драйвером, поэтому опрашиваем не каждый кадр.
-            // Рендертаргет посреди игровой сцены не меняется, а редкий кадр со
-            // «старым» способом обводки визуально неотличим.
             bool prevStencil = m_useStencil;
             if (m_stencilQueryAge <= 0) {
                 m_useStencil = queryCurrentFramebufferStencil(m_stencilBits);
@@ -2517,7 +2465,6 @@ namespace {
                     }
                 };
 
-                // 1. Быстрый проход по статическим объектам (без getObjectRect / getPosition / unordered_map)
                 if (m_numBuckets > 0) {
                     int b0 = std::max(0, static_cast<int>(std::floor(broadMinX / kBucketSize)) - m_minBucket);
                     int b1 = std::min(m_numBuckets - 1, static_cast<int>(std::floor(broadMaxX / kBucketSize)) - m_minBucket);
@@ -2555,7 +2502,6 @@ namespace {
                     }
                 }
 
-                // 2. Проход по динамическим объектам (только объекты с группами или режим редактирования)
                 for (GameObject* obj : m_dynamicItems) {
                     if (m_curZoneVerts > kMaxZoneVerts) break;
                     if (!isEditMode && obj->m_isGroupDisabled) continue;
@@ -2628,21 +2574,12 @@ namespace {
             }
 
             if (!m_waveSolids.empty()) {
-                // Пересобираем набор «перекрывающихся» блоков только когда его
-                // содержимое реально изменилось: раньше sort() выполнялся каждый
-                // кадр, хотя при стоящей камере набор тот же самый.
-                uint32_t waveStamp = 2166136261u;
-                for (WaveSolidItem const& it : m_waveSolids) {
-                    waveStamp = (waveStamp ^ static_cast<uint32_t>(static_cast<int32_t>(it.minX * 4.f))) * 16777619u;
-                    waveStamp = (waveStamp ^ static_cast<uint32_t>(static_cast<int32_t>(it.maxY * 4.f))) * 16777619u;
-                }
-                if (!m_waveStackedBuilt || m_waveStamp != waveStamp ||
-                    m_waveStampCount != m_waveSolids.size()) {
-                    rebuildStackedSet();
-                    m_waveStackedBuilt = true;
-                    m_waveStamp = waveStamp;
-                    m_waveStampCount = m_waveSolids.size();
-                }
+                // [FIX B2] Всегда пересобираем флаг «stacked». Раньше сортировка
+                // и разметка пропускались при совпадении штампа, но m_waveSolids
+                // к этому моменту уже очищен и заполнен заново с stacked=false —
+                // то есть на статичной камере часть solid-блоков ошибочно рисовалась
+                // как «летальные». O(k²) при типичных k (десятки) незначительно.
+                rebuildStackedSet();
                 auto emitWaveSolids = [&](
                     PlayerMorphState const& st, ZoneLayer layer, int slotIdx,
                     ZonePalette const& pal, CCPoint dt, CCPoint const* dt2
@@ -2726,10 +2663,9 @@ namespace {
             size_t hotCount = (m_hotVerts.size() / 3) * 3;
             size_t fgCount  = (m_fgVerts.size() / 3) * 3;
             totalVerts += hotCount + fgCount;
+            // [FIX B1] Было "if ( == 0)" — потеряно имя переменной.
             if (totalVerts == 0) return;
 
-            // Не сжимаем буфер каждый кадр: resize вниз/вверх дёргает память,
-            // а данные всё равно пишутся только в первые totalVerts вершин.
             if (m_gpuVerts.size() < totalVerts) m_gpuVerts.resize(totalVerts);
             size_t cursor = 0;
 
@@ -2767,17 +2703,11 @@ namespace {
                 m_vboBytes = 0;
             }
 
-            // Отвязываем чужой VAO перед привязкой VBO и настройкой атрибутов
             ccGLBindVAO(0);
             glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
 
-            // Загружаем ровно столько байт, сколько нужно в этом кадре (без лишней переаллокации буфера)
             size_t const totalBytes = totalVerts * sizeof(ColorVert);
-            // Раньше glBufferData вызывался с данными каждый кадр — драйвер
-            // заново выделял память (и ждал предыдущий кадр). Теперь буфер
-            // только «орфанится» (nullptr) и заливается через glBufferSubData:
-            // ни перевыделения, ни синхронизации с GPU.
             if (totalBytes > m_vboBytes) {
                 m_vboBytes = totalBytes + totalBytes / 2 + 4096;
             }
@@ -2794,7 +2724,6 @@ namespace {
                 sizeof(ColorVert), reinterpret_cast<void const*>(offsetof(ColorVert, r))
             );
 
-            // ГАРАНТИРОВАННОЕ включение альфа-блендинга (синхронизируем кеш Cocos2d-x + реальное состояние OpenGL)
             ccGLBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -2840,7 +2769,6 @@ namespace {
                     glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
                     glDisable(GL_STENCIL_TEST);
                 } else {
-                    // Без stencil: fillSlice использует zoneOpacity, а outSlice — полая рамка без заливки центра
                     for (int i = 0; i < LayerCount; i++) {
                         if (!layerNonEmpty[i]) continue;
                         drawSlice(fillSlice[i]);

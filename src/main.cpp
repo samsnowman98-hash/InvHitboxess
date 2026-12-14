@@ -62,15 +62,40 @@ namespace {
         }
     };
 
-    
+    enum ZoneLayer : int {
+        LayerInteractive = 0,
+        LayerOrb         = 1,
+        LayerSolidP1     = 2,
+        LayerSolidP2     = 3,
+        LayerHazardP1    = 4,
+        LayerHazardP2    = 5,
+        LayerCount       = 6
+    };
 
-    
+    enum class ObjKind : uint8_t {
+        None = 0,
+        Hazard = 1,
+        Solid = 2,
+        SlopeHazard = 3,
+        SlopeSolid = 4,
+        Orb = 5,
+        Interactive = 6,
+        EditorTriggerBox = 7
+    };
 
-    
+    enum class ShapeType : uint8_t {
+        Rect = 0,
+        Circle = 1,
+        OBB = 2,
+        Slope = 3
+    };
 
-    
-
-    
+    struct ZonePalette {
+        ccColor4B fill;
+        ccColor4B out;
+        ccColor3B lethalRGB;
+        ccColor3B walkRGB;
+    };
 
     struct TrailSample {
         CCPoint pos;
@@ -78,15 +103,49 @@ namespace {
         bool breakBefore = false;
     };
 
-    
+    struct SavedEditorTrail {
+        bool pendingRestore = false;
+        float p1Clock = 0.f;
+        float p2Clock = 0.f;
+        std::vector<TrailSample> p1;
+        std::vector<TrailSample> p2;
+    };
 
-    
+    struct HullCacheSlot {
+        float exHW = -1.f;
+        float exHH = -1.f;
+        float ow = -1.f;
+        bool hasInner = false;
+        uint8_t nOuter = 0;
+        uint8_t nInner = 0;
+        CCPoint outer[16];
+        CCPoint inner[16];
+    };
 
-    
+    struct StaticPolyEntry {
+        CCPoint base[4];
+        uint8_t nBase = 0;
+        HullCacheSlot slots[2]; // [0] = P1, [1] = P2 (асимметричный дуал)
+    };
 
-    
+    struct StaticSpatialItem {
+        GameObject* obj = nullptr;
+        float minX = 0.f, minY = 0.f, maxX = 0.f, maxY = 0.f;
+        float cx = 0.f, cy = 0.f;
+        float radius = 0.f;
+        ObjKind kind = ObjKind::None;
+        ShapeType shape = ShapeType::Rect;
+        uint32_t polyIdx = 0;
+    };
 
-    
+    struct WaveSolidItem {
+        GameObject* obj = nullptr;
+        ObjKind kind = ObjKind::Solid;
+        ShapeType shape = ShapeType::Rect;
+        float minX = 0.f, minY = 0.f, maxX = 0.f, maxY = 0.f;
+        float cx = 0.f, cy = 0.f;
+        float radius = 0.f;
+        CCPoint poly[4]{};
         uint8_t nPoly = 0;
         bool isAxisRect = true;
         bool stacked = false;
@@ -98,7 +157,7 @@ namespace {
         ObjKind kind = ObjKind::None;
     };
 
-inline TrigLUT const& getLUT() {
+    inline TrigLUT const& getLUT() {
         static TrigLUT const s_lut;
         return s_lut;
     }
@@ -345,11 +404,7 @@ inline TrigLUT const& getLUT() {
         }
     };
 
-    struct TrailSample {
-        CCPoint pos;
-        float time = 0.f;
-        bool breakBefore = false;
-    };
+
 
     
     SavedEditorTrail g_savedTrail;
@@ -1056,11 +1111,8 @@ inline TrigLUT const& getLUT() {
     
 
     
-        uint8_t nPoly = 0;
-        bool isAxisRect = true;
-        bool stacked = false;
-        int32_t staticPolyIdx = -1;
-    };
+
+
 
     struct PlayerMorphState {
         bool initialized = false;

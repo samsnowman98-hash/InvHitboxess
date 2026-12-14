@@ -1267,11 +1267,10 @@ namespace {
             outHW = 0.f;
             outHH = 0.f;
         } else if (kind == ObjKind::Solid || kind == ObjKind::SlopeSolid) {
-            // Блок останавливает/убивает при касании AABB игрока, значит зона —
-            // это блок + настоящие полуоси игрока. Раньше здесь стоял solidHW
-            // (0.3 от них), и зона была втрое меньше реальной границы.
-            outHW = st.hazardHW;
-            outHH = st.hazardHH;
+            // В GD смерть от твёрдого блока/склона происходит при касании
+            // малым внутренним хитбоксом игрока (0.3 * outer), а не внешним.
+            outHW = st.solidHW;
+            outHH = st.solidHH;
         } else if (kind == ObjKind::Orb || kind == ObjKind::Interactive) {
             outHW = st.interHW;
             outHH = st.interHH;
@@ -1821,58 +1820,76 @@ namespace {
                     }
                 }
             } else if (shape == ShapeType::Circle) {
-                // Точная граница смерти круглого коллайдера.
-                // Игра убивает, когда AABB игрока (exHW x exHH) пересекается с
-                // кругом радиуса radius. Геометрическое место центров игрока,
-                // при которых это происходит, — сумма Минковского круга и AABB:
-                // скруглённый прямоугольник с полуосями (radius + exHW,
-                // radius + exHH) и радиусом скругления radius.
-                // Раньше при включённом «Fix Radius Collision» вместо него
-                // рисовался круг radius + (exHW+exHH)/2 — на диагоналях он
-                // меньше реальной границы на ~0.41 * exHW, из-за чего игрок
-                // умирал, не коснувшись края. Теперь форма одна и та же.
-                (void)fixRadius;
                 CCPoint center = ccp(cx, cy);
                 float const cr = std::max(0.f, radius);
-
-                if (doOut) {
-                    if (doFill) {
-                        emitFilledRoundedBox(
-                            fillBuf, center,
-                            std::max(0.f, exHW - ow), std::max(0.f, exHH - ow),
-                            cr, fillCol
-                        );
+                if (fixRadius) {
+                    // В GD 2.2 (m_fixRadiusCollision = true) столкновение с кругом
+                    // проверяется строго как круг-круг:
+                    // ccpDistance(playerPos, objRealPos) <= playerWidth * 0.5f + objRadius.
+                    float const zoneR = cr + exHW;
+                    float const innerR = std::max(0.f, zoneR - ow);
+                    if (doOut) {
+                        if (doFill) emitFilledCircle(fillBuf, center, innerR, fillCol);
+                        if (m_useStencil) emitFilledCircle(outBuf, center, zoneR, outCol);
+                        else emitHollowCircle(outBuf, center, innerR, zoneR, outCol);
+                    } else if (doFill) {
+                        emitFilledCircle(fillBuf, center, zoneR, fillCol);
                     }
-                    if (m_useStencil) {
-                        emitFilledRoundedBox(outBuf, center, exHW, exHH, cr, outCol);
-                    } else {
-                        emitHollowRoundedBox(
-                            outBuf, center, exHW, exHH,
-                            std::max(0.f, cr - ow), cr, outCol
-                        );
-                    }
-                } else if (doFill) {
-                    emitFilledRoundedBox(fillBuf, center, exHW, exHH, cr, fillCol);
-                }
 
-                if (wantHotOrLog) {
-                    float const padX = exHW + cr + kHotSlack;
-                    float const padY = exHH + cr + kHotSlack;
-                    bool const near1 = std::abs(dot1.x - cx) <= padX && std::abs(dot1.y - cy) <= padY;
-                    bool const near2 = dot2 && std::abs(dot2->x - cx) <= padX && std::abs(dot2->y - cy) <= padY;
-                    if (near1 || near2) {
-                        float sd1 = 1e18f;
-                        float sd2 = 1e18f;
-                        if (near1) sd1 = signedDistRoundedBox(dot1, center, exHW, exHH, cr);
-                        if (near2) sd2 = signedDistRoundedBox(*dot2, center, exHW, exHH, cr);
-                        if (sd1 <= kHotSlack || sd2 <= kHotSlack) {
-                            if (sd1 <= 0.f) noteDeathLog(layer, kind, obj, -sd1);
-                            if (sd2 <= 0.f) noteDeathLog(layer, kind, obj, -sd2);
+                    if (wantHotOrLog) {
+                        float const rSlack = zoneR + kHotSlack;
+                        float const rSlack2 = rSlack * rSlack;
+                        float const d1_2 = ccpDistanceSQ(dot1, center);
+                        float const d2_2 = dot2 ? ccpDistanceSQ(*dot2, center) : 1e18f;
+                        if (d1_2 <= rSlack2 || d2_2 <= rSlack2) {
+                            float const r2 = zoneR * zoneR;
+                            if (d1_2 <= r2) noteDeathLog(layer, kind, obj, zoneR - std::sqrt(d1_2));
+                            if (dot2 && d2_2 <= r2) noteDeathLog(layer, kind, obj, zoneR - std::sqrt(d2_2));
                             if (m_cfg.hotZoneHighlight) {
-                                emitFilledRoundedBox(
-                                    m_hotVerts, center, exHW, exHH, cr,
-                                    ccColor4B{ 255, 255, 255, 255 }
-                                );
+                                emitFilledCircle(m_hotVerts, center, zoneR, ccColor4B{ 255, 255, 255, 255 });
+                            }
+                        }
+                    }
+                } else {
+                    if (doOut) {
+                        if (doFill) {
+                            emitFilledRoundedBox(
+                                fillBuf, center,
+                                exHW, exHH,
+                                std::max(0.f, cr - ow), fillCol
+                            );
+                        }
+                        if (m_useStencil) {
+                            emitFilledRoundedBox(outBuf, center, exHW, exHH, cr, outCol);
+                        } else {
+                            emitHollowRoundedBox(
+                                outBuf, center, exHW, exHH,
+                                std::max(0.f, cr - ow), cr, outCol
+                            );
+                        }
+                    } else if (doFill) {
+                        emitFilledRoundedBox(fillBuf, center, exHW, exHH, cr, fillCol);
+                    }
+
+                    if (wantHotOrLog) {
+                        float const padX = exHW + cr + kHotSlack;
+                        float const padY = exHH + cr + kHotSlack;
+                        bool const near1 = std::abs(dot1.x - cx) <= padX && std::abs(dot1.y - cy) <= padY;
+                        bool const near2 = dot2 && std::abs(dot2->x - cx) <= padX && std::abs(dot2->y - cy) <= padY;
+                        if (near1 || near2) {
+                            float sd1 = 1e18f;
+                            float sd2 = 1e18f;
+                            if (near1) sd1 = signedDistRoundedBox(dot1, center, exHW, exHH, cr);
+                            if (near2) sd2 = signedDistRoundedBox(*dot2, center, exHW, exHH, cr);
+                            if (sd1 <= kHotSlack || sd2 <= kHotSlack) {
+                                if (sd1 <= 0.f) noteDeathLog(layer, kind, obj, -sd1);
+                                if (sd2 <= 0.f) noteDeathLog(layer, kind, obj, -sd2);
+                                if (m_cfg.hotZoneHighlight) {
+                                    emitFilledRoundedBox(
+                                        m_hotVerts, center, exHW, exHH, cr,
+                                        ccColor4B{ 255, 255, 255, 255 }
+                                    );
+                                }
                             }
                         }
                     }

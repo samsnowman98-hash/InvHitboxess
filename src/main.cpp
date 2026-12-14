@@ -650,6 +650,19 @@ namespace {
         return std::sqrt(best2);
     }
 
+    // Знаковое расстояние до скруглённого прямоугольника (SDF).
+    // < 0 — точка внутри, > 0 — снаружи, |значение| — расстояние до границы.
+    // Это ровно та фигура, в которую превращается круглый коллайдер после
+    // сложения с AABB игрока, поэтому она же используется для hot-зоны и лога.
+    inline float signedDistRoundedBox(
+        CCPoint const& p, CCPoint const& c,
+        float hw, float hh, float r
+    ) {
+        float const dx = std::max(0.f, std::abs(p.x - c.x) - hw);
+        float const dy = std::max(0.f, std::abs(p.y - c.y) - hh);
+        return std::sqrt(dx * dx + dy * dy) - r;
+    }
+
     inline void pushQuad(
         std::vector<ColorVert>& buf,
         float minX, float minY, float maxX, float maxY,
@@ -1253,12 +1266,12 @@ namespace {
         if (kind == ObjKind::EditorTriggerBox) {
             outHW = 0.f;
             outHH = 0.f;
-        } else if (kind == ObjKind::Solid) {
-            outHW = st.solidHW;
-            outHH = st.solidHH;
-        } else if (kind == ObjKind::SlopeSolid && (st.isWave || st.isSpider)) {
-            outHW = st.solidHW;
-            outHH = st.solidHH;
+        } else if (kind == ObjKind::Solid || kind == ObjKind::SlopeSolid) {
+            // Блок останавливает/убивает при касании AABB игрока, значит зона —
+            // это блок + настоящие полуоси игрока. Раньше здесь стоял solidHW
+            // (0.3 от них), и зона была втрое меньше реальной границы.
+            outHW = st.hazardHW;
+            outHH = st.hazardHH;
         } else if (kind == ObjKind::Orb || kind == ObjKind::Interactive) {
             outHW = st.interHW;
             outHH = st.interHH;
@@ -1336,6 +1349,8 @@ namespace {
         std::vector<ColorVert> m_gpuVerts;
         size_t m_curZoneVerts = 0;
         GLuint m_vbo = 0;
+        size_t m_vboBytes = 0;
+        int m_stencilQueryAge = 0;
 
         bool m_useStencil = false;
         GLint m_stencilBits = 0;
@@ -1349,6 +1364,9 @@ namespace {
         int m_deathLogKind = 0;
 
         std::vector<WaveSolidItem> m_waveSolids;
+        bool m_waveStackedBuilt = false;
+        uint32_t m_waveStamp = 0;
+        size_t m_waveStampCount = 0;
 
         static constexpr float kBucketSize = 128.f;
         bool m_spatialBuilt = false;
@@ -1440,6 +1458,7 @@ namespace {
             m_p2State.reset();
             m_deathLogArmed = false;
             m_lastLevelTime = 0.0;
+            m_stencilQueryAge = 0;
         }
 
         void onBeforeTeleport(PlayerObject* p) {
@@ -1802,75 +1821,62 @@ namespace {
                     }
                 }
             } else if (shape == ShapeType::Circle) {
+                // Точная граница смерти круглого коллайдера.
+                // Игра убивает, когда AABB игрока (exHW x exHH) пересекается с
+                // кругом радиуса radius. Геометрическое место центров игрока,
+                // при которых это происходит, — сумма Минковского круга и AABB:
+                // скруглённый прямоугольник с полуосями (radius + exHW,
+                // radius + exHH) и радиусом скругления radius.
+                // Раньше при включённом «Fix Radius Collision» вместо него
+                // рисовался круг radius + (exHW+exHH)/2 — на диагоналях он
+                // меньше реальной границы на ~0.41 * exHW, из-за чего игрок
+                // умирал, не коснувшись края. Теперь форма одна и та же.
+                (void)fixRadius;
                 CCPoint center = ccp(cx, cy);
-                if (fixRadius) {
-                    float zoneR = radius + 0.5f * (exHW + exHH);
-                    float innerR = std::max(0.f, zoneR - ow);
-                    if (doOut) {
-                        if (doFill) emitFilledCircle(fillBuf, center, innerR, fillCol);
-                        if (m_useStencil) emitFilledCircle(outBuf, center, zoneR, outCol);
-                        else emitHollowCircle(outBuf, center, innerR, zoneR, outCol);
-                    } else if (doFill) {
-                        emitFilledCircle(fillBuf, center, zoneR, fillCol);
-                    }
+                float const cr = std::max(0.f, radius);
 
-                    if (wantHotOrLog) {
-                        float rSlack = zoneR + kHotSlack;
-                        float rSlack2 = rSlack * rSlack;
-                        float d1_2 = ccpDistanceSQ(dot1, center);
-                        float d2_2 = dot2 ? ccpDistanceSQ(*dot2, center) : 1e18f;
-                        if (d1_2 <= rSlack2 || d2_2 <= rSlack2) {
-                            float r2 = zoneR * zoneR;
-                            if (d1_2 <= r2) noteDeathLog(layer, kind, obj, zoneR - std::sqrt(d1_2));
-                            if (dot2 && d2_2 <= r2) noteDeathLog(layer, kind, obj, zoneR - std::sqrt(d2_2));
-                            if (m_cfg.hotZoneHighlight) {
-                                emitFilledCircle(m_hotVerts, center, zoneR, ccColor4B{ 255, 255, 255, 255 });
-                            }
-                        }
+                if (doOut) {
+                    if (doFill) {
+                        emitFilledRoundedBox(
+                            fillBuf, center,
+                            std::max(0.f, exHW - ow), std::max(0.f, exHH - ow),
+                            cr, fillCol
+                        );
                     }
-                } else {
-                    float innerR = std::max(0.f, radius - ow);
-                    if (doOut) {
-                        if (doFill) emitFilledRoundedBox(fillBuf, center, exHW, exHH, innerR, fillCol);
-                        if (m_useStencil) emitFilledRoundedBox(outBuf, center, exHW, exHH, radius, outCol);
-                        else emitHollowRoundedBox(outBuf, center, exHW, exHH, innerR, radius, outCol);
-                    } else if (doFill) {
-                        emitFilledRoundedBox(fillBuf, center, exHW, exHH, radius, fillCol);
+                    if (m_useStencil) {
+                        emitFilledRoundedBox(outBuf, center, exHW, exHH, cr, outCol);
+                    } else {
+                        emitHollowRoundedBox(
+                            outBuf, center, exHW, exHH,
+                            std::max(0.f, cr - ow), cr, outCol
+                        );
                     }
-
-                    if (wantHotOrLog) {
-                        float padX = exHW + radius + kHotSlack;
-                        float padY = exHH + radius + kHotSlack;
-                        bool near1 = std::abs(dot1.x - cx) <= padX && std::abs(dot1.y - cy) <= padY;
-                        bool near2 = dot2 && std::abs(dot2->x - cx) <= padX && std::abs(dot2->y - cy) <= padY;
-                        if (near1 || near2) {
-                            auto testLegacy = [&](CCPoint const& p, bool& exactOut, float& distOut) -> bool {
-                                float dx = std::max(0.f, std::abs(p.x - cx) - exHW);
-                                float dy = std::max(0.f, std::abs(p.y - cy) - exHH);
-                                float d2 = dx * dx + dy * dy;
-                                exactOut = d2 <= radius * radius;
-                                if (exactOut) {
-                                    distOut = std::max(0.f, radius - std::sqrt(d2));
-                                    return true;
-                                }
-                                float maxR = radius + kHotSlack;
-                                return d2 <= maxR * maxR;
-                            };
-                            bool e1 = false, e2 = false;
-                            float b1 = 0.f, b2 = 0.f;
-                            bool in1 = near1 && testLegacy(dot1, e1, b1);
-                            bool in2 = near2 && testLegacy(*dot2, e2, b2);
-                            if (in1 || in2) {
-                                if (e1) noteDeathLog(layer, kind, obj, b1);
-                                if (e2) noteDeathLog(layer, kind, obj, b2);
-                                if (m_cfg.hotZoneHighlight) {
-                                    emitFilledRoundedBox(m_hotVerts, center, exHW, exHH, radius, ccColor4B{ 255, 255, 255, 255 });
-                                }
-                            }
-                        }
-                    }
+                } else if (doFill) {
+                    emitFilledRoundedBox(fillBuf, center, exHW, exHH, cr, fillCol);
                 }
-            } else {
+
+                if (wantHotOrLog) {
+                    float const padX = exHW + cr + kHotSlack;
+                    float const padY = exHH + cr + kHotSlack;
+                    bool const near1 = std::abs(dot1.x - cx) <= padX && std::abs(dot1.y - cy) <= padY;
+                    bool const near2 = dot2 && std::abs(dot2->x - cx) <= padX && std::abs(dot2->y - cy) <= padY;
+                    if (near1 || near2) {
+                        float sd1 = 1e18f;
+                        float sd2 = 1e18f;
+                        if (near1) sd1 = signedDistRoundedBox(dot1, center, exHW, exHH, cr);
+                        if (near2) sd2 = signedDistRoundedBox(*dot2, center, exHW, exHH, cr);
+                        if (sd1 <= kHotSlack || sd2 <= kHotSlack) {
+                            if (sd1 <= 0.f) noteDeathLog(layer, kind, obj, -sd1);
+                            if (sd2 <= 0.f) noteDeathLog(layer, kind, obj, -sd2);
+                            if (m_cfg.hotZoneHighlight) {
+                                emitFilledRoundedBox(
+                                    m_hotVerts, center, exHW, exHH, cr,
+                                    ccColor4B{ 255, 255, 255, 255 }
+                                );
+                            }
+                        }
+                    }
+                }            } else {
                 // OBB или Slope
                 CCPoint localOuter[16];
                 CCPoint localInner[16];
@@ -2293,8 +2299,17 @@ namespace {
             if (!drawZones) return;
 
             // Проверяем stencil для текущего FBO ДО генерации вершин (чтобы при отсутствии stencil строить полые обводки)
+            // glGetIntegerv(GL_FRAMEBUFFER_BINDING) — потенциальная точка
+            // синхронизации с драйвером, поэтому опрашиваем не каждый кадр.
+            // Рендертаргет посреди игровой сцены не меняется, а редкий кадр со
+            // «старым» способом обводки визуально неотличим.
             bool prevStencil = m_useStencil;
-            m_useStencil = queryCurrentFramebufferStencil(m_stencilBits);
+            if (m_stencilQueryAge <= 0) {
+                m_useStencil = queryCurrentFramebufferStencil(m_stencilBits);
+                m_stencilQueryAge = 20;
+            } else {
+                m_stencilQueryAge--;
+            }
             if (prevStencil != m_useStencil) {
                 for (auto& pe : m_staticPolys) {
                     pe.slots[0].hasInner = false;
@@ -2590,7 +2605,21 @@ namespace {
             }
 
             if (!m_waveSolids.empty()) {
-                rebuildStackedSet();
+                // Пересобираем набор «перекрывающихся» блоков только когда его
+                // содержимое реально изменилось: раньше sort() выполнялся каждый
+                // кадр, хотя при стоящей камере набор тот же самый.
+                uint32_t waveStamp = 2166136261u;
+                for (WaveSolidItem const& it : m_waveSolids) {
+                    waveStamp = (waveStamp ^ static_cast<uint32_t>(static_cast<int32_t>(it.minX * 4.f))) * 16777619u;
+                    waveStamp = (waveStamp ^ static_cast<uint32_t>(static_cast<int32_t>(it.maxY * 4.f))) * 16777619u;
+                }
+                if (!m_waveStackedBuilt || m_waveStamp != waveStamp ||
+                    m_waveStampCount != m_waveSolids.size()) {
+                    rebuildStackedSet();
+                    m_waveStackedBuilt = true;
+                    m_waveStamp = waveStamp;
+                    m_waveStampCount = m_waveSolids.size();
+                }
                 auto emitWaveSolids = [&](
                     PlayerMorphState const& st, ZoneLayer layer, int slotIdx,
                     ZonePalette const& pal, CCPoint dt, CCPoint const* dt2
@@ -2649,7 +2678,7 @@ namespace {
         }
 
         void draw() override {
-            if (!m_gameLayer) return;
+            if (!m_gameLayer || !this->isVisible()) return;
             buildFrameGeometry();
 
             struct DrawSlice {
@@ -2676,7 +2705,9 @@ namespace {
             totalVerts += hotCount + fgCount;
             if (totalVerts == 0) return;
 
-            m_gpuVerts.resize(totalVerts);
+            // Не сжимаем буфер каждый кадр: resize вниз/вверх дёргает память,
+            // а данные всё равно пишутся только в первые totalVerts вершин.
+            if (m_gpuVerts.size() < totalVerts) m_gpuVerts.resize(totalVerts);
             size_t cursor = 0;
 
             auto appendSlice = [&](std::vector<ColorVert> const& src, size_t cnt) -> DrawSlice {
@@ -2710,6 +2741,7 @@ namespace {
 
             if (m_vbo == 0) {
                 glGenBuffers(1, &m_vbo);
+                m_vboBytes = 0;
             }
 
             // Отвязываем чужой VAO перед привязкой VBO и настройкой атрибутов
@@ -2719,7 +2751,15 @@ namespace {
 
             // Загружаем ровно столько байт, сколько нужно в этом кадре (без лишней переаллокации буфера)
             size_t const totalBytes = totalVerts * sizeof(ColorVert);
-            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(totalBytes), m_gpuVerts.data(), GL_STREAM_DRAW);
+            // Раньше glBufferData вызывался с данными каждый кадр — драйвер
+            // заново выделял память (и ждал предыдущий кадр). Теперь буфер
+            // только «орфанится» (nullptr) и заливается через glBufferSubData:
+            // ни перевыделения, ни синхронизации с GPU.
+            if (totalBytes > m_vboBytes) {
+                m_vboBytes = totalBytes + totalBytes / 2 + 4096;
+            }
+            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(m_vboBytes), nullptr, GL_STREAM_DRAW);
+            glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(totalBytes), m_gpuVerts.data());
 
             ccGLEnableVertexAttribs(kCCVertexAttribFlag_Position | kCCVertexAttribFlag_Color);
             glVertexAttribPointer(

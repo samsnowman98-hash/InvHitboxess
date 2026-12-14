@@ -711,10 +711,6 @@ namespace {
     constexpr size_t kMaxHotVerts = 60000;
 
     // ── РЕАЛЬНЫЕ ХИТБОКСЫ ИГРОКА (GD 2.2) ─────────────────────────────────
-    // getObjectRect()          → outer hitbox (красный)
-    // getObjectRect(0.3, 0.3)  → inner hitbox (синий, solid)
-    // Для волны outer=10, inner=3; для куба outer=30, inner=9 — это
-    // получается автоматически из getObjectRect, без магических коэффициентов.
     struct PlayerHitboxes {
         float outerHW = 15.f, outerHH = 15.f;
         float innerHW = 4.5f, innerHH = 4.5f;
@@ -783,8 +779,6 @@ namespace {
         void step(PlayerObject* p, float dt, bool smooth, float speed,
                   bool recordTrail, bool unlimitedTrail, float maxHistory) {
             if (!p) return;
-            float vSize = (p->m_vehicleSize > 0.05f) ? p->m_vehicleSize : 1.f;
-            (void)vSize;
             auto pr = p->getObjectRect();
             isWave = p->m_isDart; isSpider = p->m_isSpider;
 
@@ -851,6 +845,15 @@ namespace {
         size_t m_curZoneVerts = 0;
         GLuint m_vbo = 0; size_t m_vboBytes = 0;
 
+        // Stencil state (fixed flicker):
+        //   - m_lastFBO: последний FBO binding, для которого мы делали запрос
+        //   - запрос перезапускается только при смене FBO (обычно один раз на сессию)
+        //   - glIsEnabled(GL_STENCIL_TEST) НЕ проверяем: это transient state, не наличие буфера
+        bool m_useStencil = false;
+        GLint m_stencilBits = 0;
+        GLint m_lastFBO = -1;
+        bool m_stencilQueried = false;
+
         float m_hotClock = 0.f;
         bool m_deathLogArmed = false; int m_deathLogPlayer = 0;
         bool m_deathLogFound = false; float m_deathLogBestDist = 1e9f;
@@ -871,6 +874,53 @@ namespace {
             auto* ret = new IHOverlayNode();
             if (ret && ret->initWithLayer(layer)) { ret->autorelease(); return ret; }
             CC_SAFE_DELETE(ret); return nullptr;
+        }
+
+        // [FIX FLICKER] Обновляем состояние stencil только при смене FBO.
+        // Не проверяем glIsEnabled(GL_STENCIL_TEST): в GD/шоукейсе другие
+        // подсистемы оставляют stencil включённым, и раньше это давало
+        // ложный "false" на некоторых кадрах → блочное мигание раз в 20 кадров.
+        void updateStencilState() {
+            GLint boundFBO = 0;
+            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &boundFBO);
+            if (m_stencilQueried && m_lastFBO == boundFBO) return;
+
+            m_lastFBO = boundFBO;
+            m_stencilQueried = true;
+
+            GLint bits = 0;
+            if (boundFBO == 0) {
+                glGetIntegerv(GL_STENCIL_BITS, &bits);
+            } else {
+#if defined(GL_STENCIL_ATTACHMENT) && defined(GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE)
+                GLint attachType = GL_NONE;
+                glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
+                    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &attachType);
+                if (attachType != GL_NONE) {
+#ifdef GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE
+                    GLint fboBits = 0;
+                    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
+                        GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE, &fboBits);
+                    bits = (fboBits > 0) ? fboBits : 8;
+#else
+                    bits = 8;
+#endif
+                }
+#endif
+            }
+
+            bool newUse = (bits > 0);
+            if (newUse != m_useStencil) {
+                m_useStencil = newUse;
+                m_stencilBits = bits;
+                // Инвалидируем hull-кэш: inner hull зависит от пути (stencil vs geom)
+                for (auto& pe : m_staticPolys) {
+                    pe.slots[0].hasInner = false;
+                    pe.slots[1].hasInner = false;
+                }
+            } else {
+                m_stencilBits = bits;
+            }
         }
 
         void syncConfigIfNeeded(bool force = false) {
@@ -1090,12 +1140,10 @@ namespace {
             }
         }
 
-        // [TWO-PASS] Без stencil. Outline'ы пишутся как сплошные внешние фигуры
-        // в m_outlineVerts (рисуются первыми), fills — как внутренние inset-фигуры
-        // в m_fillVerts (рисуются вторыми). Fill «съедает» внутреннюю часть своего
-        // outline'а → кольцо; в местах перекрытия с чужими зонами чужие fill'ы
-        // покрывают наш outline → стык визуально сливается.
-        // При zoneOpacity==0 (doFill==false) fallback на геометрическое кольцо.
+        // [STENCIL] Для «литого» вида: outline всегда как полная внешняя фигура,
+        // fills — как inset-фигура. Stencil-проход (в draw) маскирует outline
+        // за пределами union fills → перекрывающиеся зоны сливаются.
+        // Fallback (нет stencil): outline как полое кольцо (геометрия).
         void emitZoneDirect(GameObject* obj, ObjKind kind, ShapeType shape,
             float minX, float minY, float maxX, float maxY,
             float cx, float cy, float radius,
@@ -1126,7 +1174,7 @@ namespace {
             computeZoneExpansion(kind, st, exHW, exHH);
 
             bool const doOut  = m_cfg.zoneOutline && outCol.a > 0 && m_cfg.outlineWidth > 0.01f;
-            bool const doFill = fillCol.a > 0;
+            bool const doFill = (fillCol.a > 0) || (m_useStencil && doOut);
             bool const wantHotOrLog = m_cfg.hotZoneHighlight || m_deathLogArmed;
             constexpr float kHotSlack = 1.5f;
 
@@ -1139,23 +1187,19 @@ namespace {
 
             if (shape == ShapeType::Rect) {
                 if (kind == ObjKind::EditorTriggerBox) {
-                    if (doFill) {
-                        pushQuad(fillBuf, minX, minY, maxX, maxY, fillCol);
-                        if (doOut) pushQuad(outBuf, minX-ow, minY-ow, maxX+ow, maxY+ow, outCol);
-                    } else if (doOut) {
-                        pushHollowQuad(outBuf, minX-ow, minY-ow, maxX+ow, maxY+ow, minX, minY, maxX, maxY, outCol);
+                    if (doFill) pushQuad(fillBuf, minX, minY, maxX, maxY, fillCol);
+                    if (doOut) {
+                        if (m_useStencil) pushQuad(outBuf, minX-ow, minY-ow, maxX+ow, maxY+ow, outCol);
+                        else pushHollowQuad(outBuf, minX-ow, minY-ow, maxX+ow, maxY+ow, minX, minY, maxX, maxY, outCol);
                     }
                 } else {
                     float ox0 = minX - exHW, oy0 = minY - exHH, ox1 = maxX + exHW, oy1 = maxY + exHH;
                     if (doOut) {
                         float fillHW = std::max(0.f, exHW - ow), fillHH = std::max(0.f, exHH - ow);
                         float ix0 = minX - fillHW, iy0 = minY - fillHH, ix1 = maxX + fillHW, iy1 = maxY + fillHH;
-                        if (doFill) {
-                            pushQuad(fillBuf, ix0, iy0, ix1, iy1, fillCol);
-                            pushQuad(outBuf, ox0, oy0, ox1, oy1, outCol); // сплошной внешний, pass 1
-                        } else {
-                            pushHollowQuad(outBuf, ox0, oy0, ox1, oy1, ix0, iy0, ix1, iy1, outCol);
-                        }
+                        if (doFill) pushQuad(fillBuf, ix0, iy0, ix1, iy1, fillCol);
+                        if (m_useStencil) pushQuad(outBuf, ox0, oy0, ox1, oy1, outCol);
+                        else pushHollowQuad(outBuf, ox0, oy0, ox1, oy1, ix0, iy0, ix1, iy1, outCol);
                     } else if (doFill) {
                         pushQuad(fillBuf, ox0, oy0, ox1, oy1, fillCol);
                     }
@@ -1188,12 +1232,9 @@ namespace {
                     float const zoneR = cr + exHW;
                     float const innerR = std::max(0.f, zoneR - ow);
                     if (doOut) {
-                        if (doFill) {
-                            emitFilledCircle(fillBuf, center, innerR, fillCol);
-                            emitFilledCircle(outBuf, center, zoneR, outCol); // сплошной внешний
-                        } else {
-                            emitHollowCircle(outBuf, center, innerR, zoneR, outCol);
-                        }
+                        if (doFill) emitFilledCircle(fillBuf, center, innerR, fillCol);
+                        if (m_useStencil) emitFilledCircle(outBuf, center, zoneR, outCol);
+                        else emitHollowCircle(outBuf, center, innerR, zoneR, outCol);
                     } else if (doFill) {
                         emitFilledCircle(fillBuf, center, zoneR, fillCol);
                     }
@@ -1212,12 +1253,9 @@ namespace {
                     }
                 } else {
                     if (doOut) {
-                        if (doFill) {
-                            emitFilledRoundedBox(fillBuf, center, exHW, exHH, std::max(0.f, cr-ow), fillCol);
-                            emitFilledRoundedBox(outBuf, center, exHW, exHH, cr, outCol); // сплошной внешний
-                        } else {
-                            emitHollowRoundedBox(outBuf, center, exHW, exHH, std::max(0.f, cr-ow), cr, outCol);
-                        }
+                        if (doFill) emitFilledRoundedBox(fillBuf, center, exHW, exHH, std::max(0.f, cr-ow), fillCol);
+                        if (m_useStencil) emitFilledRoundedBox(outBuf, center, exHW, exHH, cr, outCol);
+                        else emitHollowRoundedBox(outBuf, center, exHW, exHH, std::max(0.f, cr-ow), cr, outCol);
                     } else if (doFill) {
                         emitFilledRoundedBox(fillBuf, center, exHW, exHH, cr, fillCol);
                     }
@@ -1240,8 +1278,7 @@ namespace {
                     }
                 }
             } else {
-                // OBB / Slope. Для doFill: inner = Minkowski(inner_hw, inner_hh).
-                // Для !doFill: inner = computeInwardInsetPoly (nInner == nOuter).
+                // OBB / Slope
                 CCPoint localOuter[16], localInner[16];
                 CCPoint const* outerHull = localOuter; CCPoint const* innerHull = localInner;
                 int nOuter = 0, nInner = 0;
@@ -1254,7 +1291,7 @@ namespace {
                 } else {
                     nOuter = computeBoxMinkowskiHull(basePoly, nBase, exHW, exHH, localOuter);
                     if (doOut && nOuter >= 3) {
-                        if (doFill) {
+                        if (m_useStencil) {
                             nInner = computeBoxMinkowskiHull(basePoly, nBase,
                                 std::max(0.f, exHW-ow), std::max(0.f, exHH-ow), localInner);
                         } else {
@@ -1272,12 +1309,9 @@ namespace {
                 }
                 if (nOuter >= 3) {
                     if (doOut) {
-                        if (doFill) {
-                            if (nInner >= 3) pushConvexFan(fillBuf, innerHull, nInner, fillCol);
-                            pushConvexFan(outBuf, outerHull, nOuter, outCol); // сплошной внешний
-                        } else {
-                            pushHollowConvexRing(outBuf, outerHull, innerHull, nOuter, outCol);
-                        }
+                        if (doFill && nInner >= 3) pushConvexFan(fillBuf, innerHull, nInner, fillCol);
+                        if (m_useStencil) pushConvexFan(outBuf, outerHull, nOuter, outCol);
+                        else if (nInner == nOuter) pushHollowConvexRing(outBuf, outerHull, innerHull, nOuter, outCol);
                     } else if (doFill) {
                         pushConvexFan(fillBuf, outerHull, nOuter, fillCol);
                     }
@@ -1536,6 +1570,9 @@ namespace {
             syncPlayerOpacity(drawZones && m_cfg.hidePlayer && !isEditMode);
             if (!drawZones) return;
 
+            // [FIX FLICKER] Обновляем stencil-состояние (по смене FBO, один раз).
+            updateStencilState();
+
             auto* objLayer = m_gameLayer->m_objectLayer;
             auto winSize = CCDirector::sharedDirector()->getWinSize();
             CCPoint scr[4] = {
@@ -1734,10 +1771,6 @@ namespace {
             }
 
             if (!m_waveSolids.empty()) {
-                // Всегда пересобираем stacked-флаги: m_waveSolids очищен в начале
-                // кадра и заполнен заново с stacked=false, поэтому кэшировать
-                // нельзя (иначе на статичной камере часть solid'ов рисуется как
-                // lethal вместо walk).
                 rebuildStackedSet();
                 auto emitWaveSolids = [&](PlayerMorphState const& st, ZoneLayer layer, int slotIdx,
                     ZonePalette const& pal, CCPoint dt, CCPoint const* dt2) {
@@ -1779,18 +1812,23 @@ namespace {
             }
         }
 
-        // [TWO-PASS] Без stencil: пакуем буфер в порядке
-        //   [outlines 0..LayerCount-1] [fills 0..LayerCount-1] [hot] [fg]
-        // и рисуем двумя вызовами на зоны:
-        //   Pass 1 — все outline'ы (сплошные внешние фигуры),
-        //   Pass 2 — все fill'ы (внутренние inset'ы, «съедают» внутренность
-        //            outline'ов и чужие outline'ы в местах перекрытия → merge).
+        // [STENCIL] «Литая» заливка:
+        //   Pass 1: ВСЕ fills (ALWAYS + REPLACE stencil=1) — fills сливаются
+        //           по цвету (обычный alpha blend, верхний слой поверх).
+        //   Pass 2: ВСЕ outlines (NOTEQUAL 1) — рисуются только вне union fills.
+        //           Никогда не лезут на чужой fill → нет шва, одна обводка вокруг
+        //           всей объединённой зоны. Один ref=1 на все слои — это и чинит
+        //           старый bleed (разные ref пускали hazard outline на solid fill).
+        // Fallback (нет stencil): per-layer fill + outline (полое кольцо).
         void draw() override {
             if (!m_gameLayer || !this->isVisible()) return;
             buildFrameGeometry();
 
+            struct DrawSlice { GLint first; GLsizei count; };
+            DrawSlice fillSlice[LayerCount]{}, outSlice[LayerCount]{};
             bool anyZone = false;
             size_t totalVerts = 0;
+
             for (int i = 0; i < LayerCount; i++) {
                 size_t fc = (m_fillVerts[i].size()/3)*3;
                 size_t oc = (m_outlineVerts[i].size()/3)*3;
@@ -1802,44 +1840,46 @@ namespace {
             if (totalVerts == 0) return;
 
             if (m_gpuVerts.size() < totalVerts) m_gpuVerts.resize(totalVerts);
-
             size_t cursor = 0;
-            size_t outStart = cursor;
-            for (int i = 0; i < LayerCount; i++) {
-                size_t oc = (m_outlineVerts[i].size()/3)*3;
-                if (oc > 0) {
-                    std::memcpy(m_gpuVerts.data()+cursor, m_outlineVerts[i].data(), oc*sizeof(ColorVert));
-                    cursor += oc;
-                }
-            }
-            size_t outEnd = cursor;
 
+            // Группированный layout: [fills all] [outlines all] [hot] [fg]
             size_t fillStart = cursor;
             for (int i = 0; i < LayerCount; i++) {
                 size_t fc = (m_fillVerts[i].size()/3)*3;
                 if (fc > 0) {
+                    fillSlice[i] = { (GLint)cursor, (GLsizei)fc };
                     std::memcpy(m_gpuVerts.data()+cursor, m_fillVerts[i].data(), fc*sizeof(ColorVert));
                     cursor += fc;
                 }
             }
             size_t fillEnd = cursor;
 
-            size_t hotStart = cursor;
+            size_t outStart = cursor;
+            for (int i = 0; i < LayerCount; i++) {
+                size_t oc = (m_outlineVerts[i].size()/3)*3;
+                if (oc > 0) {
+                    outSlice[i] = { (GLint)cursor, (GLsizei)oc };
+                    std::memcpy(m_gpuVerts.data()+cursor, m_outlineVerts[i].data(), oc*sizeof(ColorVert));
+                    cursor += oc;
+                }
+            }
+            size_t outEnd = cursor;
+
+            DrawSlice hotSlice{};
             if (hotCount > 0) {
                 float pulse = 0.5f + 0.5f * std::sin(m_hotClock * 9.f);
                 GLubyte a = (GLubyte)std::clamp(255.f*m_cfg.hotOpacity*(0.35f+0.65f*pulse), 0.f, 255.f);
                 for (size_t i = 0; i < hotCount; i++) m_hotVerts[i].a = a;
+                hotSlice = { (GLint)cursor, (GLsizei)hotCount };
                 std::memcpy(m_gpuVerts.data()+cursor, m_hotVerts.data(), hotCount*sizeof(ColorVert));
                 cursor += hotCount;
             }
-            size_t hotEnd = cursor;
-
-            size_t fgStart = cursor;
+            DrawSlice fgSlice{};
             if (fgCount > 0) {
+                fgSlice = { (GLint)cursor, (GLsizei)fgCount };
                 std::memcpy(m_gpuVerts.data()+cursor, m_fgVerts.data(), fgCount*sizeof(ColorVert));
                 cursor += fgCount;
             }
-            size_t fgEnd = cursor;
 
             auto* shader = CCShaderCache::sharedShaderCache()->programForKey(kCCShader_PositionColor);
             if (!shader) return;
@@ -1864,16 +1904,41 @@ namespace {
             ccGLBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-            auto drawRange = [](size_t start, size_t end) {
-                if (end > start) glDrawArrays(GL_TRIANGLES, (GLint)start, (GLsizei)(end - start));
-            };
+            auto drawSlice = [](DrawSlice const& s) { if (s.count > 0) glDrawArrays(GL_TRIANGLES, s.first, s.count); };
 
             if (anyZone) {
-                drawRange(outStart, outEnd);   // Pass 1: все outline'ы (сплошные внешние)
-                drawRange(fillStart, fillEnd); // Pass 2: все fill'ы (внутренние inset'ы)
+                if (m_useStencil) {
+                    glEnable(GL_STENCIL_TEST);
+                    glStencilMask(0xFF);
+                    glClearStencil(0);
+                    glClear(GL_STENCIL_BUFFER_BIT);
+
+                    // Pass 1: все fills. ALWAYS + REPLACE(1) — заполняют stencil=1
+                    // и рисуют цвет (если alpha=0, stencil всё равно ставится,
+                    // цвет не меняется — это нужно для zoneOpacity=0).
+                    glStencilFunc(GL_ALWAYS, 1, 0xFF);
+                    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+                    if (fillEnd > fillStart)
+                        glDrawArrays(GL_TRIANGLES, (GLint)fillStart, (GLsizei)(fillEnd - fillStart));
+
+                    // Pass 2: все outlines. NOTEQUAL 1 — рисуются только вне union fills.
+                    glStencilFunc(GL_NOTEQUAL, 1, 0xFF);
+                    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+                    if (outEnd > outStart)
+                        glDrawArrays(GL_TRIANGLES, (GLint)outStart, (GLsizei)(outEnd - outStart));
+
+                    glStencilFunc(GL_ALWAYS, 0, 0xFF);
+                    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+                    glDisable(GL_STENCIL_TEST);
+                } else {
+                    for (int i = 0; i < LayerCount; i++) {
+                        drawSlice(fillSlice[i]);
+                        drawSlice(outSlice[i]);
+                    }
+                }
             }
-            drawRange(hotStart, hotEnd);
-            drawRange(fgStart, fgEnd);
+            drawSlice(hotSlice);
+            drawSlice(fgSlice);
             glBindBuffer(GL_ARRAY_BUFFER, 0);
         }
     };
